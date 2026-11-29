@@ -1,0 +1,11 @@
+/target/
+/dist/
+/output/
+*.pdb
+*.log
+*.bak
+*.tmp
+/config.toml
+/history/
+desktop.ini
+.DS_Store

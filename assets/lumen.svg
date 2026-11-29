@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  
+  <rect width="512" height="512" rx="122" fill="#5865F2" />
+
+  
+  <g fill="#FFFFFF">
+    
+    <path d="M 190 54 H 102 A 48 48 0 0 0 54 102 V 190 H 90 V 102 A 12 12 0 0 1 102 90 H 190 Z" />
+    
+    <path d="M 322 458 H 410 A 48 48 0 0 0 458 410 V 322 H 422 V 410 A 12 12 0 0 1 410 422 H 322 Z" />
+  </g>
+
+  
+  <g fill="#1B1E26">
+    
+    <path d="M 180 170 L 200 132 Q 206 120 220 120 H 292 Q 306 120 312 132 L 332 170 Z" />
+    
+    <rect x="128" y="166" width="256" height="180" rx="28" />
+    
+    <circle cx="256" cy="256" r="114" />
+  </g>
+
+  
+  <circle cx="256" cy="256" r="72" fill="#5865F2" />
+
+  
+  <path d="M 256 152 Q 260 252 360 256 Q 260 260 256 360 Q 252 260 152 256 Q 252 252 256 152 Z" fill="#FFFFFF" />
+</svg>
