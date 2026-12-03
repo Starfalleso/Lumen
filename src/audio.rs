@@ -7,14 +7,71 @@ use std::time::Duration;
 
 use windows::Win32::Media::Audio::{
     AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK,
-    IAudioCaptureClient, IAudioClient, IMMDeviceEnumerator, MMDeviceEnumerator, WAVEFORMATEX,
-    WAVEFORMATEXTENSIBLE, eCapture, eConsole, eRender,
+    DEVICE_STATE_ACTIVE, IAudioCaptureClient, IAudioClient, IMMDeviceEnumerator, MMDeviceEnumerator,
+    WAVEFORMATEX, WAVEFORMATEXTENSIBLE, eCapture, eConsole, eRender,
 };
 use windows::Win32::System::Com::{
     CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
-    CoUninitialize,
+    CoUninitialize, STGM_READ,
 };
-use windows::core::GUID;
+use windows::Win32::UI::Shell::PropertiesSystem::PROPERTYKEY;
+use windows::core::{GUID, HSTRING};
+
+const PKEY_DEVICE_FRIENDLY_NAME: PROPERTYKEY = PROPERTYKEY {
+    fmtid: GUID::from_u128(0xa45c254e_df1c_4efd_8020_67d146a850e0),
+    pid: 14,
+};
+
+/// Active WASAPI audio endpoint info for Settings device selection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AudioDeviceInfo {
+    pub id: String,
+    pub name: String,
+}
+
+/// Enumerates active WASAPI output (`is_output = true`) or microphone (`is_output = false`) devices.
+pub fn list_audio_devices(is_output: bool) -> Vec<AudioDeviceInfo> {
+    unsafe {
+        let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let com_ok = hr.is_ok();
+        let mut out = Vec::new();
+        let enumerator: windows::core::Result<IMMDeviceEnumerator> =
+            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL);
+        if let Ok(enumerator) = enumerator {
+            let flow = if is_output { eRender } else { eCapture };
+            if let Ok(collection) = enumerator.EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE) {
+                let count = collection.GetCount().unwrap_or(0);
+                for idx in 0..count {
+                    let Ok(dev) = collection.Item(idx) else {
+                        continue;
+                    };
+                    let Ok(id_pwstr) = dev.GetId() else {
+                        continue;
+                    };
+                    let id = id_pwstr.to_string().unwrap_or_default();
+                    CoTaskMemFree(Some(id_pwstr.0 as *const _));
+                    if id.is_empty() {
+                        continue;
+                    }
+                    let mut name = id.clone();
+                    if let Ok(store) = dev.OpenPropertyStore(STGM_READ) {
+                        if let Ok(prop) = store.GetValue(&PKEY_DEVICE_FRIENDLY_NAME) {
+                            let s = prop.to_string();
+                            if !s.is_empty() {
+                                name = s;
+                            }
+                        }
+                    }
+                    out.push(AudioDeviceInfo { id, name });
+                }
+            }
+        }
+        if com_ok {
+            CoUninitialize();
+        }
+        out
+    }
+}
 
 const TARGET_SAMPLE_RATE: usize = 48_000;
 const TARGET_CHANNELS: usize = 2;
@@ -64,6 +121,8 @@ impl AudioMixer {
         sys_enabled: Arc<AtomicBool>,
         mic_enabled: Arc<AtomicBool>,
         paused: Arc<AtomicBool>,
+        sys_device_id: Option<String>,
+        mic_device_id: Option<String>,
     ) -> Self {
         let sys_buf = Arc::new(Mutex::new(VecDeque::with_capacity(MAX_QUEUED_SAMPLES)));
         let mic_buf = Arc::new(Mutex::new(VecDeque::with_capacity(MAX_QUEUED_SAMPLES)));
@@ -78,7 +137,7 @@ impl AudioMixer {
             let st = stop.clone();
             if let Ok(jh) = thread::Builder::new()
                 .name("lumen-audio-sys".to_owned())
-                .spawn(move || capture_loop(true, buf, en, p, st, sys_ready_tx))
+                .spawn(move || capture_loop(true, sys_device_id, buf, en, p, st, sys_ready_tx))
             {
                 threads.push(jh);
             }
@@ -92,7 +151,7 @@ impl AudioMixer {
             let st = stop.clone();
             if let Ok(jh) = thread::Builder::new()
                 .name("lumen-audio-mic".to_owned())
-                .spawn(move || capture_loop(false, buf, en, p, st, mic_ready_tx))
+                .spawn(move || capture_loop(false, mic_device_id, buf, en, p, st, mic_ready_tx))
             {
                 threads.push(jh);
             }
@@ -189,6 +248,7 @@ pub fn mix_stereo_to_pcm16(sys: &[f32], mic: &[f32], sample_count: usize) -> Vec
 
 fn capture_loop(
     is_loopback: bool,
+    device_id: Option<String>,
     queue: Arc<Mutex<VecDeque<f32>>>,
     enabled: Arc<AtomicBool>,
     paused: Arc<AtomicBool>,
@@ -199,7 +259,7 @@ fn capture_loop(
         let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
         let com_ok = hr.is_ok();
 
-        let setup = init_wasapi_client(is_loopback);
+        let setup = init_wasapi_client(is_loopback, device_id.as_deref());
         let Ok((client, capture_client, fmt)) = setup else {
             let _ = ready_tx.send(false);
             if com_ok {
@@ -286,12 +346,18 @@ fn capture_loop(
 
 unsafe fn init_wasapi_client(
     is_loopback: bool,
+    device_id: Option<&str>,
 ) -> windows::core::Result<(IAudioClient, IAudioCaptureClient, SourceFormat)> {
     unsafe {
         let enumerator: IMMDeviceEnumerator =
             CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
         let flow = if is_loopback { eRender } else { eCapture };
-        let device = enumerator.GetDefaultAudioEndpoint(flow, eConsole)?;
+        let device = match device_id.filter(|id| !id.is_empty()) {
+            Some(id) => enumerator
+                .GetDevice(&HSTRING::from(id))
+                .or_else(|_| enumerator.GetDefaultAudioEndpoint(flow, eConsole))?,
+            None => enumerator.GetDefaultAudioEndpoint(flow, eConsole)?,
+        };
         let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
         let mix_ptr = client.GetMixFormat()?;
         let fmt = parse_wave_format(mix_ptr);

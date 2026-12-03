@@ -11,12 +11,14 @@ use gpui::{
 use image::{Rgba, RgbaImage};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows::Win32::Foundation::HWND;
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_RBUTTON};
 
 use crate::beautify::{StudioTool, StudioWindow};
 use crate::capture::{self, PhysicalRect};
 use crate::config::Config;
 use crate::history;
 use crate::theme::ThemePalette;
+use crate::win_hooks;
 use crate::win_window;
 
 /// Outcome of attempting to vertically stitch `bottom` below `top`.
@@ -156,7 +158,7 @@ impl ScrollCaptureSession {
         Self::close_active(cx);
 
         let (work, _) = win_window::primary_work_area();
-        let w = 328i32;
+        let w = 396i32;
         let h = 54i32;
         let x = work.x + (work.width - w) / 2;
         let y = work.y + 18;
@@ -208,6 +210,7 @@ impl ScrollCaptureSession {
             stop_requested: stop_requested.clone(),
             cancelled: cancelled.clone(),
         });
+        win_hooks::set_scroll_hooks(true, Some(stop_requested.clone()), Some(cancelled.clone()));
 
         cx.spawn(async move |cx| {
             let mut stitched = initial;
@@ -223,9 +226,30 @@ impl ScrollCaptureSession {
 
                 // Scroll 3 wheel notches down inside the selected region.
                 capture::send_scroll_wheel_at(center_x, center_y, -360);
-                cx.background_executor()
-                    .timer(Duration::from_millis(380))
-                    .await;
+                for _ in 0..6 {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(62))
+                        .await;
+                    if stop_requested.load(Ordering::SeqCst) || cancelled.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    if unsafe { GetAsyncKeyState(VK_RBUTTON.0 as i32) } < 0 {
+                        stop_requested.store(true, Ordering::SeqCst);
+                        break;
+                    }
+                    if let Some((cx_pos, cy_pos)) = capture::cursor_screen_pos() {
+                        let over_hud = cx_pos >= x
+                            && cx_pos <= x + w
+                            && cy_pos >= y
+                            && cy_pos <= y + h;
+                        if !over_hud
+                            && ((cx_pos - center_x).abs() > 65 || (cy_pos - center_y).abs() > 65)
+                        {
+                            stop_requested.store(true, Ordering::SeqCst);
+                            break;
+                        }
+                    }
+                }
 
                 if stop_requested.load(Ordering::SeqCst) || cancelled.load(Ordering::SeqCst) {
                     break;
@@ -257,6 +281,7 @@ impl ScrollCaptureSession {
                 }
             }
 
+            win_hooks::set_scroll_hooks(false, None, None);
             let was_cancelled = cancelled.load(Ordering::SeqCst);
             let _ = handle.update(cx, |_, window, _| {
                 uninstall_guard(window);
@@ -279,6 +304,7 @@ impl ScrollCaptureSession {
 
     /// Cancels and closes any active scrolling capture session.
     pub fn close_active(cx: &mut App) {
+        win_hooks::set_scroll_hooks(false, None, None);
         let Some(state) = active_scroll().lock().expect("scroll lock").take() else {
             return;
         };
@@ -372,7 +398,7 @@ impl Render for ScrollHudView {
                     .items_center()
                     .gap_1p5()
                     .child(
-                        chip("scroll-finish".into(), "Finish".into(), true, false).on_click(
+                        chip("scroll-finish".into(), "Done & Stitch".into(), true, false).on_click(
                             cx.listener(|this, _, _, _| {
                                 this.stop_requested.store(true, Ordering::SeqCst);
                             }),

@@ -13,6 +13,7 @@ use gpui::{
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows::Win32::Foundation::HWND;
 
+use crate::audio::{self, AudioDeviceInfo};
 use crate::config::{self, Config, StackCorner};
 use crate::system;
 use crate::theme::{ThemeId, ThemePalette};
@@ -104,11 +105,23 @@ fn user_subdir(folder: &str) -> PathBuf {
         .join(folder)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HotkeySlot {
+    Fullscreen,
+    Ocr,
+    RecordMp4,
+    RecordGif,
+    Scroll,
+}
+
 struct SettingsView {
     config: Config,
     palette: ThemePalette,
     tx: Sender<CaptureCommand>,
     focus_handle: FocusHandle,
+    capturing_hotkey: Option<HotkeySlot>,
+    output_devices: Vec<AudioDeviceInfo>,
+    input_devices: Vec<AudioDeviceInfo>,
     toast: Option<String>,
 }
 
@@ -120,7 +133,30 @@ impl SettingsView {
             palette,
             tx,
             focus_handle: cx.focus_handle(),
+            capturing_hotkey: None,
+            output_devices: audio::list_audio_devices(true),
+            input_devices: audio::list_audio_devices(false),
             toast: None,
+        }
+    }
+
+    fn hotkey_value(&self, slot: HotkeySlot) -> &str {
+        match slot {
+            HotkeySlot::Fullscreen => &self.config.hotkey_fullscreen,
+            HotkeySlot::Ocr => &self.config.hotkey_ocr,
+            HotkeySlot::RecordMp4 => &self.config.hotkey_record_mp4,
+            HotkeySlot::RecordGif => &self.config.hotkey_record_gif,
+            HotkeySlot::Scroll => &self.config.hotkey_scroll,
+        }
+    }
+
+    fn set_hotkey_value(&mut self, slot: HotkeySlot, value: String) {
+        match slot {
+            HotkeySlot::Fullscreen => self.config.hotkey_fullscreen = value,
+            HotkeySlot::Ocr => self.config.hotkey_ocr = value,
+            HotkeySlot::RecordMp4 => self.config.hotkey_record_mp4 = value,
+            HotkeySlot::RecordGif => self.config.hotkey_record_gif = value,
+            HotkeySlot::Scroll => self.config.hotkey_scroll = value,
         }
     }
 
@@ -147,9 +183,61 @@ impl SettingsView {
         window.remove_window();
     }
 
-    fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, _cx: &mut Context<Self>) {
+    fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = event.keystroke.key.as_str();
         let mods = &event.keystroke.modifiers;
+
+        if let Some(slot) = self.capturing_hotkey {
+            if key == "escape" {
+                self.capturing_hotkey = None;
+                cx.notify();
+                return;
+            }
+            if key == "backspace" || key == "delete" {
+                self.set_hotkey_value(slot, String::new());
+                self.capturing_hotkey = None;
+                self.persist("Hotkey cleared");
+                cx.notify();
+                return;
+            }
+            let normalized = match key.to_ascii_lowercase().as_str() {
+                "control" | "shift" | "alt" | "platform" | "function" => return,
+                "space" => "Space".to_owned(),
+                other if other.len() == 1 && other.as_bytes()[0].is_ascii_alphanumeric() => {
+                    other.to_ascii_uppercase()
+                }
+                other if other.starts_with('f') && other[1..].parse::<u8>().is_ok() => {
+                    other.to_ascii_uppercase()
+                }
+                _ => return,
+            };
+            if !mods.control && !mods.alt && !mods.shift {
+                self.toast = Some("Include Ctrl, Alt, or Shift in global hotkey".to_owned());
+                cx.notify();
+                return;
+            }
+            let mut parts = Vec::new();
+            if mods.control {
+                parts.push("Ctrl");
+            }
+            if mods.alt {
+                parts.push("Alt");
+            }
+            if mods.shift {
+                parts.push("Shift");
+            }
+            let combo = if parts.is_empty() {
+                normalized
+            } else {
+                format!("{}+{}", parts.join("+"), normalized)
+            };
+            self.set_hotkey_value(slot, combo);
+            self.capturing_hotkey = None;
+            self.persist("Global hotkey updated");
+            cx.notify();
+            return;
+        }
+
         if key == "escape" || (mods.control && key == "w") {
             self.close_self(window);
         }
@@ -344,6 +432,37 @@ impl Render for SettingsView {
                                 div()
                                     .text_xs()
                                     .text_color(self.palette.text_primary)
+                                    .child("Instant Copy on Mouse Release"),
+                            )
+                            .child(
+                                chip(
+                                    "set-instant-copy".into(),
+                                    if self.config.instant_copy_on_release {
+                                        "On"
+                                    } else {
+                                        "Off"
+                                    }
+                                    .into(),
+                                    self.config.instant_copy_on_release,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.config.instant_copy_on_release =
+                                        !this.config.instant_copy_on_release;
+                                    this.persist("Instant copy preference saved");
+                                    cx.notify();
+                                })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(self.palette.text_primary)
                                     .child(if system::is_packaged_msix() {
                                         "Start with Windows (Managed by Windows Store)"
                                     } else {
@@ -376,6 +495,69 @@ impl Render for SettingsView {
                                     cx.notify();
                                 })),
                             ),
+                    ),
+            )
+            // Custom Global Hotkeys
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .p_3()
+                    .rounded(px(8.0))
+                    .bg(self.palette.surface_elevated)
+                    .border_1()
+                    .border_color(self.palette.border)
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(self.palette.text_muted)
+                            .child("Custom Global Hotkeys (Click to set, Backspace to clear)"),
+                    )
+                    .children(
+                        [
+                            (HotkeySlot::Fullscreen, "Full Screen", "hk-fullscreen"),
+                            (HotkeySlot::Ocr, "Pull Text (OCR)", "hk-ocr"),
+                            (HotkeySlot::RecordMp4, "Record MP4", "hk-mp4"),
+                            (HotkeySlot::RecordGif, "Record GIF", "hk-gif"),
+                            (HotkeySlot::Scroll, "Scrolling Capture", "hk-scroll"),
+                        ]
+                        .into_iter()
+                        .map(|(slot, label, id)| {
+                            let is_cap = self.capturing_hotkey == Some(slot);
+                            let val = self.hotkey_value(slot);
+                            let btn_label = if is_cap {
+                                "Press keys...".to_owned()
+                            } else if val.is_empty() {
+                                "Not Set".to_owned()
+                            } else {
+                                val.to_owned()
+                            };
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(self.palette.text_primary)
+                                        .child(label),
+                                )
+                                .child(
+                                    chip(id.into(), SharedString::from(btn_label), is_cap).on_click(
+                                        cx.listener(move |this, _, window, cx| {
+                                            window.focus(&this.focus_handle);
+                                            this.capturing_hotkey = if this.capturing_hotkey == Some(slot) {
+                                                None
+                                            } else {
+                                                Some(slot)
+                                            };
+                                            cx.notify();
+                                        }),
+                                    ),
+                                )
+                        }),
                     ),
             )
             // Corner Stack placement & timeout
@@ -722,6 +904,42 @@ impl Render for SettingsView {
                                     )
                                     .child(
                                         chip(
+                                            "set-rec-ripples".into(),
+                                            if self.config.record_click_ripples {
+                                                "Click Ripples: On"
+                                            } else {
+                                                "Click Ripples: Off"
+                                            }
+                                            .into(),
+                                            self.config.record_click_ripples,
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.config.record_click_ripples =
+                                                !this.config.record_click_ripples;
+                                            this.persist("Click ripples preference saved");
+                                            cx.notify();
+                                        })),
+                                    )
+                                    .child(
+                                        chip(
+                                            "set-gif-trim".into(),
+                                            if self.config.gif_trim_after_record {
+                                                "GIF Trim: On"
+                                            } else {
+                                                "GIF Trim: Off"
+                                            }
+                                            .into(),
+                                            self.config.gif_trim_after_record,
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.config.gif_trim_after_record =
+                                                !this.config.gif_trim_after_record;
+                                            this.persist("GIF trim preference saved");
+                                            cx.notify();
+                                        })),
+                                    )
+                                    .child(
+                                        chip(
                                             "set-rec-mic".into(),
                                             if self.config.record_microphone {
                                                 "Mic: On"
@@ -739,6 +957,88 @@ impl Render for SettingsView {
                                         })),
                                     ),
                             ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(self.palette.text_primary)
+                                    .child("System Audio Device"),
+                            )
+                            .child({
+                                let cur_name = self
+                                    .config
+                                    .audio_output_device
+                                    .as_deref()
+                                    .and_then(|id| {
+                                        self.output_devices.iter().find(|d| d.id == id).map(|d| d.name.clone())
+                                    })
+                                    .unwrap_or_else(|| "System Default".to_owned());
+                                let label: String = cur_name.chars().take(28).collect();
+                                chip("set-audio-out-dev".into(), SharedString::from(label), self.config.audio_output_device.is_some())
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if this.output_devices.is_empty() {
+                                            this.config.audio_output_device = None;
+                                        } else {
+                                            let next = match this.config.audio_output_device.as_deref() {
+                                                None => Some(this.output_devices[0].id.clone()),
+                                                Some(cur) => {
+                                                    let pos = this.output_devices.iter().position(|d| d.id == cur);
+                                                    pos.and_then(|i| this.output_devices.get(i + 1).map(|d| d.id.clone()))
+                                                }
+                                            };
+                                            this.config.audio_output_device = next;
+                                        }
+                                        this.persist("System audio device updated");
+                                        cx.notify();
+                                    }))
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(self.palette.text_primary)
+                                    .child("Microphone Device"),
+                            )
+                            .child({
+                                let cur_name = self
+                                    .config
+                                    .audio_input_device
+                                    .as_deref()
+                                    .and_then(|id| {
+                                        self.input_devices.iter().find(|d| d.id == id).map(|d| d.name.clone())
+                                    })
+                                    .unwrap_or_else(|| "System Default".to_owned());
+                                let label: String = cur_name.chars().take(28).collect();
+                                chip("set-audio-in-dev".into(), SharedString::from(label), self.config.audio_input_device.is_some())
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if this.input_devices.is_empty() {
+                                            this.config.audio_input_device = None;
+                                        } else {
+                                            let next = match this.config.audio_input_device.as_deref() {
+                                                None => Some(this.input_devices[0].id.clone()),
+                                                Some(cur) => {
+                                                    let pos = this.input_devices.iter().position(|d| d.id == cur);
+                                                    pos.and_then(|i| this.input_devices.get(i + 1).map(|d| d.id.clone()))
+                                                }
+                                            };
+                                            this.config.audio_input_device = next;
+                                        }
+                                        this.persist("Microphone device updated");
+                                        cx.notify();
+                                    }))
+                            }),
                     )
                     .child(
                         div()

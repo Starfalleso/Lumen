@@ -1,7 +1,8 @@
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::mem::size_of;
-use std::sync::{Mutex, OnceLock};
+use std::ptr::{copy_nonoverlapping, null_mut};
+use std::sync::{Mutex, Once, OnceLock};
 
 use anyhow::Result;
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
@@ -9,20 +10,28 @@ use windows::Win32::Graphics::Dwm::{
     DWMNCRP_DISABLED, DWMWA_BORDER_COLOR, DWMWA_NCRENDERING_POLICY, DWMWA_WINDOW_CORNER_PREFERENCE,
     DWMWCP_DONOTROUND, DwmSetWindowAttribute,
 };
+use windows::Win32::Graphics::Gdi::{
+    BITMAPINFO, BITMAPINFOHEADER, BeginPaint, BitBlt, CreateCompatibleDC, CreateDIBSection,
+    DIB_RGB_COLORS, DeleteDC, DeleteObject, EndPaint, HBITMAP, PAINTSTRUCT, SRCCOPY, SelectObject,
+};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, ReleaseCapture, SetCapture, VK_LBUTTON,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, CallWindowProcW, GWL_EXSTYLE, GWL_STYLE, GWLP_WNDPROC, GetCursor,
-    GetWindowLongPtrW, GetWindowRect, HTCLIENT, HWND_TOPMOST, IDC_ARROW, LoadCursorW,
-    SPI_GETWORKAREA, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOSIZE,
-    SWP_SHOWWINDOW, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetCursor, SetForegroundWindow,
-    SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, SystemParametersInfoW,
-    USER_DEFAULT_SCREEN_DPI, WDA_EXCLUDEFROMCAPTURE, WM_NCDESTROY, WM_SETCURSOR, WM_SETTINGCHANGE,
-    WNDPROC, WS_BORDER, WS_CAPTION, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP, WS_THICKFRAME,
+    BringWindowToTop, CallWindowProcW, ClipCursor, CreateWindowExW, DefWindowProcW, DestroyWindow,
+    GWL_EXSTYLE, GWL_STYLE, GWLP_WNDPROC, GetCursor, GetWindowLongPtrW, GetWindowRect, HTCLIENT,
+    HWND_TOPMOST, IDC_ARROW, LoadCursorW, RegisterClassW, SPI_GETWORKAREA, SW_SHOWNOACTIVATE,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_SHOWWINDOW,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetCursor, SetForegroundWindow, SetWindowDisplayAffinity,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, SystemParametersInfoW, USER_DEFAULT_SCREEN_DPI,
+    WDA_EXCLUDEFROMCAPTURE, WM_ERASEBKGND, WM_NCHITTEST, WM_NCDESTROY, WM_PAINT, WM_SETCURSOR,
+    WM_SETTINGCHANGE,
+    WNDCLASSW, WNDPROC, WS_BORDER, WS_CAPTION, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP, WS_THICKFRAME,
 };
+use windows::core::w;
 
 use crate::capture::PhysicalRect;
 
@@ -200,6 +209,26 @@ pub fn release_mouse_capture() {
     }
 }
 
+/// Constrains the physical cursor to the given screen rectangle during an active drag.
+pub fn clip_cursor_rect(x: i32, y: i32, w: i32, h: i32) {
+    let rect = RECT {
+        left: x,
+        top: y,
+        right: x + w.max(1),
+        bottom: y + h.max(1),
+    };
+    unsafe {
+        let _ = ClipCursor(Some(&rect));
+    }
+}
+
+/// Releases any active `ClipCursor` constraint.
+pub fn unclip_cursor() {
+    unsafe {
+        let _ = ClipCursor(None);
+    }
+}
+
 /// Returns `true` if the physical left mouse button is currently pressed.
 pub fn is_left_mouse_down() -> bool {
     unsafe { (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000) != 0 }
@@ -282,6 +311,10 @@ unsafe extern "system" fn guarded_wndproc(
         return res;
     }
 
+    if msg == WM_NCHITTEST {
+        return LRESULT(HTCLIENT as isize);
+    }
+
     if msg == WM_SETCURSOR && (lparam.0 & 0xFFFF) as u32 == HTCLIENT {
         let res = call_original_wndproc(hwnd, msg, wparam, lparam);
         unsafe {
@@ -319,5 +352,154 @@ fn call_original_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
         unsafe { CallWindowProcW(prev_proc, hwnd, msg, wparam, lparam) }
     } else {
         LRESULT(0)
+    }
+}
+
+static BACKDROP_CLASS_INIT: Once = Once::new();
+static BACKDROP_BITMAPS: OnceLock<Mutex<HashMap<isize, (isize, i32, i32)>>> = OnceLock::new();
+
+fn backdrop_bitmaps() -> &'static Mutex<HashMap<isize, (isize, i32, i32)>> {
+    BACKDROP_BITMAPS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Creates a pure Win32 GDI `BitBlt` backdrop window holding `bgra` (`w × h × 4`) underneath
+/// the transparent GPUI overlay so GPUI does not trigger fullscreen DirectFlip / MPO transitions.
+pub fn create_backdrop_window(x: i32, y: i32, w: i32, h: i32, bgra: &[u8]) -> Option<isize> {
+    if w <= 0 || h <= 0 || bgra.len() != (w as usize) * (h as usize) * 4 {
+        return None;
+    }
+
+    unsafe {
+        let hinstance = GetModuleHandleW(None).unwrap_or_default();
+        let class_name = w!("LumenBackdropWindowClass");
+        BACKDROP_CLASS_INIT.call_once(|| {
+            let wc = WNDCLASSW {
+                lpfnWndProc: Some(backdrop_wnd_proc),
+                hInstance: hinstance.into(),
+                lpszClassName: class_name,
+                ..Default::default()
+            };
+            RegisterClassW(&wc);
+        });
+
+        let mut bmi = BITMAPINFO::default();
+        bmi.bmiHeader = BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: w,
+            biHeight: -h, // top-down DIB
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: 0,
+            ..Default::default()
+        };
+        let mut bits_ptr: *mut std::ffi::c_void = null_mut();
+        let Ok(hbmp) = CreateDIBSection(None, &bmi, DIB_RGB_COLORS, &mut bits_ptr, None, 0) else {
+            return None;
+        };
+        if bits_ptr.is_null() {
+            let _ = DeleteObject(hbmp);
+            return None;
+        }
+        copy_nonoverlapping(bgra.as_ptr(), bits_ptr as *mut u8, bgra.len());
+
+        let Ok(hwnd) = CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
+            class_name,
+            w!("Lumen Backdrop"),
+            WS_POPUP,
+            x,
+            y,
+            w,
+            h,
+            None,
+            None,
+            hinstance,
+            None,
+        ) else {
+            let _ = DeleteObject(hbmp);
+            return None;
+        };
+
+        let ncrp = DWMNCRP_DISABLED;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_NCRENDERING_POLICY,
+            &ncrp as *const _ as *const _,
+            size_of::<u32>() as u32,
+        );
+        let corner_pref = DWMWCP_DONOTROUND;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            &corner_pref as *const _ as *const _,
+            size_of::<u32>() as u32,
+        );
+
+        backdrop_bitmaps()
+            .lock()
+            .expect("backdrop map")
+            .insert(hwnd.0 as isize, (hbmp.0 as isize, w, h));
+
+        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        Some(hwnd.0 as isize)
+    }
+}
+
+/// Destroys a Win32 GDI backdrop window created by `create_backdrop_window` and frees its bitmap.
+pub fn destroy_backdrop_window(hwnd_val: isize) {
+    if hwnd_val == 0 {
+        return;
+    }
+    unsafe {
+        let _ = DestroyWindow(HWND(hwnd_val as *mut _));
+    }
+    if let Some((hbmp_val, _, _)) = backdrop_bitmaps()
+        .lock()
+        .expect("backdrop map")
+        .remove(&hwnd_val)
+    {
+        if hbmp_val != 0 {
+            unsafe {
+                let _ = DeleteObject(HBITMAP(hbmp_val as *mut _));
+            }
+        }
+    }
+}
+
+unsafe extern "system" fn backdrop_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_ERASEBKGND => LRESULT(1),
+        WM_PAINT => {
+            let entry = backdrop_bitmaps()
+                .lock()
+                .expect("backdrop map")
+                .get(&(hwnd.0 as isize))
+                .copied();
+            let mut ps = PAINTSTRUCT::default();
+            let hdc = unsafe { BeginPaint(hwnd, &mut ps) };
+            if let Some((hbmp_val, w, h)) = entry {
+                if !hdc.is_invalid() && hbmp_val != 0 {
+                    unsafe {
+                        let hdc_mem = CreateCompatibleDC(hdc);
+                        if !hdc_mem.is_invalid() {
+                            let old = SelectObject(hdc_mem, HBITMAP(hbmp_val as *mut _));
+                            let _ = BitBlt(hdc, 0, 0, w, h, hdc_mem, 0, 0, SRCCOPY);
+                            SelectObject(hdc_mem, old);
+                            let _ = DeleteDC(hdc_mem);
+                        }
+                    }
+                }
+            }
+            unsafe {
+                let _ = EndPaint(hwnd, &ps);
+            }
+            LRESULT(0)
+        }
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
     }
 }

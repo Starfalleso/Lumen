@@ -27,12 +27,14 @@ use windows::Win32::Media::MediaFoundation::{
 };
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
 use windows::Win32::System::SystemInformation::GetLocalTime;
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON};
 use windows::core::PCWSTR;
 
 use crate::audio::AudioMixer;
 use crate::capture::{self, PhysicalRect};
 use crate::config::Config;
 use crate::gif_encode::GifEncoder;
+use crate::gif_trim::{GifTrimWindow, RecordedGifClip};
 use crate::stack::compute_stack_card_rect;
 use crate::theme::ThemePalette;
 use crate::win_window;
@@ -437,6 +439,77 @@ fn next_recording_path(save_dir: &Path, format: RecordFormat) -> Result<PathBuf>
 
 /// Manages an active screen recording session (H.264 MP4 or animated GIF), live click-through
 /// border overlay, floating non-capturable HUD, and post-recording corner Done card.
+#[derive(Clone, Copy)]
+struct ClickRipple {
+    x: i32,
+    y: i32,
+    born: Instant,
+    is_right: bool,
+}
+
+fn blend_ring_pixel(img: &mut RgbaImage, px_x: i32, px_y: i32, color: [u8; 3], alpha: f32) {
+    if px_x < 0 || px_y < 0 || px_x >= img.width() as i32 || px_y >= img.height() as i32 {
+        return;
+    }
+    let a = alpha.clamp(0.0, 1.0);
+    if a <= 0.01 {
+        return;
+    }
+    let p = img.get_pixel_mut(px_x as u32, px_y as u32);
+    p[0] = ((p[0] as f32 * (1.0 - a)) + (color[0] as f32 * a)).round() as u8;
+    p[1] = ((p[1] as f32 * (1.0 - a)) + (color[1] as f32 * a)).round() as u8;
+    p[2] = ((p[2] as f32 * (1.0 - a)) + (color[2] as f32 * a)).round() as u8;
+    p[3] = 255;
+}
+
+fn draw_circle_ring(
+    img: &mut RgbaImage,
+    cx: i32,
+    cy: i32,
+    radius: f32,
+    thickness: f32,
+    color: [u8; 3],
+    alpha: f32,
+) {
+    let r_outer = (radius + thickness).ceil() as i32;
+    let r_min = (radius - thickness).max(0.0);
+    let r_max = radius + thickness;
+    for dy in -r_outer..=r_outer {
+        for dx in -r_outer..=r_outer {
+            let d = ((dx * dx + dy * dy) as f32).sqrt();
+            if d >= r_min && d <= r_max {
+                let edge = 1.0 - ((d - radius).abs() / thickness.max(0.5)).min(1.0);
+                blend_ring_pixel(img, cx + dx, cy + dy, color, alpha * edge);
+            }
+        }
+    }
+}
+
+fn draw_click_ripples(
+    img: &mut RgbaImage,
+    ripples: &[ClickRipple],
+    cursor_rel: Option<(i32, i32)>,
+) {
+    if let Some((cx, cy)) = cursor_rel {
+        draw_circle_ring(img, cx, cy, 8.0, 1.8, [255, 220, 90], 0.45);
+    }
+    let now = Instant::now();
+    for r in ripples {
+        let t = now.duration_since(r.born).as_secs_f32() / 0.38;
+        if t >= 1.0 {
+            continue;
+        }
+        let radius = 6.0 + t * 24.0;
+        let alpha = (1.0 - t) * 0.85;
+        let color = if r.is_right {
+            [248, 113, 113]
+        } else {
+            [56, 189, 248]
+        };
+        draw_circle_ring(img, r.x, r.y, radius, 2.4, color, alpha);
+    }
+}
+
 pub struct RecordingSession;
 
 impl RecordingSession {
@@ -600,7 +673,7 @@ impl RecordingSession {
 
         let join_handle = thread::Builder::new()
             .name("lumen-recorder".to_owned())
-            .spawn(move || -> Result<()> {
+            .spawn(move || -> Result<Option<RecordedGifClip>> {
                 if countdown_secs > 0 {
                     let total_ms = countdown_secs * 1000;
                     let cd_start = Instant::now();
@@ -622,7 +695,7 @@ impl RecordingSession {
                 }
                 cd_worker.store(0, Ordering::SeqCst);
                 if cancel_worker.load(Ordering::SeqCst) || stop_worker.load(Ordering::SeqCst) {
-                    return Ok(());
+                    return Ok(None);
                 }
 
                 enum Encoder {
@@ -659,6 +732,8 @@ impl RecordingSession {
                         sys_worker,
                         mic_worker,
                         paused_worker.clone(),
+                        cfg_worker.audio_output_device.clone(),
+                        cfg_worker.audio_input_device.clone(),
                     ))
                 } else {
                     None
@@ -686,6 +761,10 @@ impl RecordingSession {
                 let mut audio_frames_written = 0u64;
                 let mut active_ms = 0u64;
                 let mut last_tick = Instant::now();
+                let mut ripples: Vec<ClickRipple> = Vec::new();
+                let mut prev_lbutton = false;
+                let mut prev_rbutton = false;
+                let click_ripples_enabled = cfg_worker.record_click_ripples;
 
                 loop {
                     if stop_worker.load(Ordering::SeqCst) || cancel_worker.load(Ordering::SeqCst) {
@@ -704,7 +783,50 @@ impl RecordingSession {
                     active_ms += dt;
                     elapsed_worker.store(active_ms / 1000, Ordering::SeqCst);
 
-                    if let Ok(raw_img) = capture::capture_screen_rect_rgba(even_rect) {
+                    let cursor_rel = if click_ripples_enabled {
+                        let ldown = unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) } < 0;
+                        let rdown = unsafe { GetAsyncKeyState(VK_RBUTTON.0 as i32) } < 0;
+                        let rel = capture::cursor_screen_pos().and_then(|(cx, cy)| {
+                            let rx = cx - even_rect.x;
+                            let ry = cy - even_rect.y;
+                            if rx >= 0 && ry >= 0 && rx < even_rect.width && ry < even_rect.height {
+                                Some((rx, ry))
+                            } else {
+                                None
+                            }
+                        });
+                        if ldown && !prev_lbutton {
+                            if let Some((rx, ry)) = rel {
+                                ripples.push(ClickRipple {
+                                    x: rx,
+                                    y: ry,
+                                    born: now,
+                                    is_right: false,
+                                });
+                            }
+                        }
+                        if rdown && !prev_rbutton {
+                            if let Some((rx, ry)) = rel {
+                                ripples.push(ClickRipple {
+                                    x: rx,
+                                    y: ry,
+                                    born: now,
+                                    is_right: true,
+                                });
+                            }
+                        }
+                        prev_lbutton = ldown;
+                        prev_rbutton = rdown;
+                        ripples.retain(|r| now.duration_since(r.born).as_millis() < 400);
+                        rel
+                    } else {
+                        None
+                    };
+
+                    if let Ok(mut raw_img) = capture::capture_screen_rect_rgba(even_rect) {
+                        if click_ripples_enabled {
+                            draw_click_ripples(&mut raw_img, &ripples, cursor_rel);
+                        }
                         match &mut encoder {
                             Encoder::Mp4(w) => {
                                 let _ = w.write_frame(&raw_img, frame_idx);
@@ -745,14 +867,30 @@ impl RecordingSession {
 
                 if cancel_worker.load(Ordering::SeqCst) {
                     drop(encoder);
-                    return Ok(());
+                    return Ok(None);
                 }
 
                 match encoder {
-                    Encoder::Mp4(w) => w.finish()?,
-                    Encoder::Gif(g) => g.finish()?,
+                    Encoder::Mp4(w) => {
+                        w.finish()?;
+                        Ok(None)
+                    }
+                    Encoder::Gif(g) => {
+                        if cfg_worker.gif_trim_after_record {
+                            let (path, width, height, delay_cs, frames) = g.into_frames();
+                            Ok(Some(RecordedGifClip {
+                                path,
+                                width,
+                                height,
+                                delay_cs,
+                                frames,
+                            }))
+                        } else {
+                            g.finish()?;
+                            Ok(None)
+                        }
+                    }
                 }
-                Ok(())
             })?;
 
         let done_cfg = config;
@@ -790,7 +928,13 @@ impl RecordingSession {
 
             if was_cancelled {
                 let _ = fs::remove_file(&output_path);
-            } else if matches!(res, Ok(Ok(()))) && output_path.exists() {
+            } else if let Ok(Ok(Some(clip))) = res {
+                let _ = cx.update(|cx| {
+                    let _ = GifTrimWindow::open(clip, done_cfg, cx);
+                    crate::system::trim_working_set();
+                });
+                return;
+            } else if matches!(res, Ok(Ok(None))) && output_path.exists() {
                 let _ = capture::copy_file_to_clipboard(&output_path);
                 let path_for_card = output_path.clone();
                 let _ = cx.update(|cx| {
@@ -1087,7 +1231,7 @@ fn format_file_size(bytes: u64) -> String {
     }
 }
 
-fn open_done_card(
+pub fn open_done_card(
     path: PathBuf,
     format: RecordFormat,
     config: Config,

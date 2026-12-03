@@ -20,6 +20,7 @@ use crate::theme::ThemePalette;
 use crate::win_window;
 
 const MIN_PIN_SIDE: i32 = 80;
+#[allow(dead_code)]
 const RESIZE_MARGIN_LOGICAL: f32 = 12.0;
 const MIN_OPACITY: f32 = 0.20;
 const MAX_OPACITY: f32 = 1.00;
@@ -32,6 +33,7 @@ fn active_pins() -> &'static Mutex<Vec<AnyWindowHandle>> {
 
 /// Interactive drag/resize zone on a pinned window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
 pub enum ResizeZone {
     Move,
     North,
@@ -190,6 +192,7 @@ pub fn compute_initial_pin_rect(
 }
 
 /// Determines which move or resize handle zone contains `(lx, ly)` inside a `(w, h)` rectangle.
+#[allow(dead_code)]
 pub fn hit_test_resize(lx: f32, ly: f32, w: f32, h: f32, margin: f32) -> ResizeZone {
     let left = lx <= margin;
     let right = lx >= (w - margin);
@@ -359,16 +362,7 @@ impl PinView {
             return;
         };
 
-        let scale = win_window::window_scale_factor(hwnd);
-        let logical_w = physical_to_logical(start_rect.width, scale);
-        let logical_h = physical_to_logical(start_rect.height, scale);
-        let zone = hit_test_resize(
-            f32::from(event.position.x),
-            f32::from(event.position.y),
-            logical_w,
-            logical_h,
-            RESIZE_MARGIN_LOGICAL,
-        );
+        let zone = ResizeZone::Move;
 
         win_window::capture_mouse(hwnd);
         self.hovered_zone = zone;
@@ -383,11 +377,11 @@ impl PinView {
 
     fn on_mouse_move(
         &mut self,
-        event: &MouseMoveEvent,
+        _event: &MouseMoveEvent,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(hwnd) = self.hwnd() else {
+        let Some(_hwnd) = self.hwnd() else {
             return;
         };
 
@@ -436,21 +430,9 @@ impl PinView {
             return;
         }
 
-        if let Some(rect) = win_window::window_rect(hwnd) {
-            let scale = win_window::window_scale_factor(hwnd);
-            let logical_w = physical_to_logical(rect.width, scale);
-            let logical_h = physical_to_logical(rect.height, scale);
-            let zone = hit_test_resize(
-                f32::from(event.position.x),
-                f32::from(event.position.y),
-                logical_w,
-                logical_h,
-                RESIZE_MARGIN_LOGICAL,
-            );
-            if zone != self.hovered_zone {
-                self.hovered_zone = zone;
-                cx.notify();
-            }
+        if self.hovered_zone != ResizeZone::Move {
+            self.hovered_zone = ResizeZone::Move;
+            cx.notify();
         }
     }
 
@@ -466,6 +448,46 @@ impl PinView {
         }
     }
 
+    fn scale_pin(&mut self, zoom_in: bool, cx: &mut Context<Self>) {
+        let Some(hwnd) = self.hwnd() else {
+            return;
+        };
+        let Some(rect) = win_window::window_rect(hwnd) else {
+            return;
+        };
+        let (work, _) = win_window::primary_work_area();
+        let aspect = (self.image.width().max(1) as f32 / self.image.height().max(1) as f32).max(0.05);
+        let factor = if zoom_in { 1.1 } else { 1.0 / 1.1 };
+
+        let mut nw = (rect.width as f32 * factor).round() as i32;
+        let mut nh = (nw as f32 / aspect).round() as i32;
+
+        if nw < MIN_PIN_SIDE || nh < MIN_PIN_SIDE {
+            if aspect >= 1.0 {
+                nh = MIN_PIN_SIDE;
+                nw = (nh as f32 * aspect).round().max(MIN_PIN_SIDE as f32) as i32;
+            } else {
+                nw = MIN_PIN_SIDE;
+                nh = (nw as f32 / aspect).round().max(MIN_PIN_SIDE as f32) as i32;
+            }
+        }
+        let max_w = (work.width * 2).max(MIN_PIN_SIDE);
+        let max_h = (work.height * 2).max(MIN_PIN_SIDE);
+        if nw > max_w {
+            nw = max_w;
+            nh = (nw as f32 / aspect).round().max(MIN_PIN_SIDE as f32) as i32;
+        }
+        if nh > max_h {
+            nh = max_h;
+            nw = (nh as f32 * aspect).round().max(MIN_PIN_SIDE as f32) as i32;
+        }
+
+        let hwnd_raw = self.hwnd;
+        App::defer(cx, move |_| {
+            win_window::move_resize_topmost(HWND(hwnd_raw as *mut _), rect.x, rect.y, nw, nh);
+        });
+    }
+
     fn on_scroll_wheel(
         &mut self,
         event: &ScrollWheelEvent,
@@ -476,11 +498,18 @@ impl PinView {
             ScrollDelta::Lines(pt) => pt.y,
             ScrollDelta::Pixels(pt) => f32::from(pt.y),
         };
-        let next = adjust_opacity(self.opacity, delta_y);
-        if (next - self.opacity).abs() > f32::EPSILON {
-            self.opacity = next;
-            self.status_badge = Some(format!("{}%", (self.opacity * 100.0).round() as i32));
-            cx.notify();
+        if delta_y.abs() <= f32::EPSILON {
+            return;
+        }
+        if event.modifiers.control {
+            let next = adjust_opacity(self.opacity, delta_y);
+            if (next - self.opacity).abs() > f32::EPSILON {
+                self.opacity = next;
+                self.status_badge = Some(format!("{}%", (self.opacity * 100.0).round() as i32));
+                cx.notify();
+            }
+        } else {
+            self.scale_pin(delta_y > 0.0, cx);
         }
     }
 
@@ -534,7 +563,10 @@ impl PinView {
 }
 
 impl Render for PinView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let viewport = window.viewport_size();
+        let show_badge = viewport.width >= px(150.0) && viewport.height >= px(90.0);
+        let show_zoom = viewport.width >= px(110.0) && viewport.height >= px(76.0);
         let cursor = if self.drag.as_ref().is_some_and(|d| d.zone == ResizeZone::Move) {
             CursorStyle::ClosedHand
         } else {
@@ -581,36 +613,73 @@ impl Render for PinView {
         if self.hovered || self.drag.is_some() {
             let pct = format!("{}%", (self.opacity * 100.0).round() as i32);
             let badge = self.status_badge.clone().unwrap_or(pct);
-            let handle_dot = || {
-                div()
-                    .w(px(7.0))
-                    .h(px(7.0))
-                    .rounded(px(999.0))
-                    .bg(self.palette.accent)
-                    .border_1()
-                    .border_color(gpui::white())
-            };
 
             root = root
-                .child(div().absolute().top(px(3.0)).left(px(3.0)).child(handle_dot()))
-                .child(div().absolute().top(px(3.0)).right(px(3.0)).child(handle_dot()))
-                .child(div().absolute().bottom(px(3.0)).left(px(3.0)).child(handle_dot()))
-                .child(div().absolute().bottom(px(3.0)).right(px(3.0)).child(handle_dot()))
-                .child(
-                    div()
-                        .absolute()
-                        .bottom(px(8.0))
-                        .right(px(8.0))
-                        .px_2()
-                        .py_0p5()
-                        .rounded(px(6.0))
-                        .bg(self.palette.surface)
-                        .border_1()
-                        .border_color(self.palette.border)
-                        .text_xs()
-                        .text_color(self.palette.text_primary)
-                        .child(SharedString::from(badge)),
-                )
+                .when(show_badge, |this| {
+                    this.child(
+                        div()
+                            .absolute()
+                            .bottom(px(8.0))
+                            .left(px(8.0))
+                            .px_2()
+                            .py_0p5()
+                            .rounded(px(6.0))
+                            .bg(self.palette.surface)
+                            .border_1()
+                            .border_color(self.palette.border)
+                            .text_xs()
+                            .text_color(self.palette.text_primary)
+                            .child(SharedString::from(badge)),
+                    )
+                })
+                .when(show_zoom, |this| {
+                    this.child(
+                        div()
+                            .id("pin-zoom-controls")
+                            .absolute()
+                            .bottom(px(8.0))
+                            .right(px(8.0))
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .id("pin-zoom-out")
+                                    .px_2()
+                                    .py_0p5()
+                                    .rounded(px(6.0))
+                                    .bg(self.palette.surface)
+                                    .border_1()
+                                    .border_color(self.palette.border)
+                                    .text_xs()
+                                    .text_color(self.palette.text_primary)
+                                    .cursor(CursorStyle::PointingHand)
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.scale_pin(false, cx);
+                                    }))
+                                    .child("-"),
+                            )
+                            .child(
+                                div()
+                                    .id("pin-zoom-in")
+                                    .px_2()
+                                    .py_0p5()
+                                    .rounded(px(6.0))
+                                    .bg(self.palette.surface)
+                                    .border_1()
+                                    .border_color(self.palette.border)
+                                    .text_xs()
+                                    .text_color(self.palette.text_primary)
+                                    .cursor(CursorStyle::PointingHand)
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.scale_pin(true, cx);
+                                    }))
+                                    .child("+"),
+                            ),
+                    )
+                })
                 .child(
                     div()
                         .id("pin-close-btn")

@@ -74,6 +74,14 @@ impl GifEncoder {
         self.encode_inner()
     }
 
+    /// Consumes the encoder without encoding yet and returns `(path, width, height, delay_cs, frames)`.
+    pub fn into_frames(mut self) -> (PathBuf, u16, u16, u16, Vec<RgbaImage>) {
+        self.finished = true;
+        let path = std::mem::take(&mut self.path);
+        let frames = std::mem::take(&mut self.frames);
+        (path, self.width, self.height, self.delay_cs, frames)
+    }
+
     fn encode_inner(&mut self) -> Result<()> {
         if self.finished {
             return Ok(());
@@ -173,6 +181,21 @@ impl GifEncoder {
         writer.flush()?;
         Ok(())
     }
+}
+
+/// Encodes a pre-captured slice of RGBA frames into a looping GIF89a file at `path`.
+pub fn encode_gif_frames(
+    path: &Path,
+    width: u16,
+    height: u16,
+    delay_cs: u16,
+    frames: &[RgbaImage],
+) -> Result<()> {
+    let mut enc = GifEncoder::new(path, width, height, delay_cs)?;
+    for frame in frames {
+        enc.write_frame(frame)?;
+    }
+    enc.finish()
 }
 
 impl Drop for GifEncoder {

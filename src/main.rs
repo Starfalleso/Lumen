@@ -6,6 +6,7 @@ mod beautify;
 mod capture;
 mod config;
 mod gif_encode;
+mod gif_trim;
 mod history;
 mod ocr;
 mod overlay;
@@ -69,6 +70,7 @@ fn parse_cli_args(args: impl IntoIterator<Item = String>) -> CliAction {
     for arg in args.into_iter().skip(1) {
         match arg.as_str() {
             "--capture" | "--region" => return CliAction::Command(CaptureCommand::Region),
+            "--fullscreen" => return CliAction::Command(CaptureCommand::FullScreen),
             "--delay3" => return CliAction::Command(CaptureCommand::DelayedRegion(3)),
             "--delay5" => return CliAction::Command(CaptureCommand::DelayedRegion(5)),
             "--window" => return CliAction::Command(CaptureCommand::Window),
@@ -113,6 +115,7 @@ fn try_acquire_single_instance() -> Option<MutexGuard> {
 fn send_ipc_command(cmd: CaptureCommand) {
     let payload = match cmd {
         CaptureCommand::Region => b"region".as_slice(),
+        CaptureCommand::FullScreen => b"fullscreen".as_slice(),
         CaptureCommand::DelayedRegion(3) => b"delay3".as_slice(),
         CaptureCommand::DelayedRegion(_) => b"delay5".as_slice(),
         CaptureCommand::Window => b"window".as_slice(),
@@ -183,6 +186,7 @@ fn spawn_ipc_server(tx: Sender<CaptureCommand>) {
                             .trim();
                         let cmd = match msg {
                             "region" => Some(CaptureCommand::Region),
+                            "fullscreen" => Some(CaptureCommand::FullScreen),
                             "delay3" => Some(CaptureCommand::DelayedRegion(3)),
                             "delay5" => Some(CaptureCommand::DelayedRegion(5)),
                             "window" => Some(CaptureCommand::Window),
@@ -255,7 +259,7 @@ fn main() {
     }
 
     spawn_ipc_server(tx.clone());
-    let hooks = HookController::start(cfg.replace_print_screen, tx.clone());
+    let hooks = HookController::start(&cfg, tx.clone());
     let tray = TrayController::start(cfg.replace_print_screen, cfg.start_with_windows, tx.clone());
     let cmd_tx = tx;
 
@@ -297,6 +301,14 @@ fn main() {
                             let _ = cx.update(|cx| {
                                 if let Err(e) = OverlaySession::open(CaptureMode::Region, cfg_snapshot, cx) {
                                     eprintln!("Lumen region capture error: {e:#}");
+                                }
+                            });
+                        }
+                        CaptureCommand::FullScreen => {
+                            let cfg_snapshot = cfg.clone();
+                            let _ = cx.update(|cx| {
+                                if let Err(e) = overlay::capture_full_screen_now(cfg_snapshot, cx) {
+                                    eprintln!("Lumen fullscreen capture error: {e:#}");
                                 }
                             });
                         }
@@ -370,6 +382,7 @@ fn main() {
                             cfg = Config::load_or_default();
                             last_cfg_mtime = config::config_modified_time();
                             hooks.set_replace_print_screen(cfg.replace_print_screen);
+                            hooks.update_hotkeys(&cfg);
                             tray.sync_replace_print_screen(cfg.replace_print_screen);
                             tray.sync_start_with_windows(cfg.start_with_windows);
                             let _ = system::set_startup_enabled(cfg.start_with_windows);
@@ -440,6 +453,7 @@ fn main() {
                         last_cfg_mtime = mtime;
                         cfg = Config::load_or_default();
                         hooks.set_replace_print_screen(cfg.replace_print_screen);
+                        hooks.update_hotkeys(&cfg);
                         tray.sync_replace_print_screen(cfg.replace_print_screen);
                         tray.sync_start_with_windows(cfg.start_with_windows);
                         let _ = system::set_startup_enabled(cfg.start_with_windows);

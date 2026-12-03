@@ -31,18 +31,18 @@
 
 ## Quickstart
 
-1. Download and run **`LumenSetup-0.1.0.exe`** from **[GitHub Releases](https://github.com/Starfalleso/Lumen/releases/latest)** (per-user install to `%LOCALAPPDATA%\Programs\Lumen`, no admin prompt required).
-2. In Windows 11, open **Settings → Accessibility → Keyboard** and turn **Off** **"Use the Print screen key to open screen capture"** so `PrtSc` opens Lumen directly.
+1. Download and run **`LumenSetup-0.2.0.exe`** from **[GitHub Releases](https://github.com/Starfalleso/Lumen/releases/latest)** (per-user install to `%LOCALAPPDATA%\Programs\Lumen`, no admin prompt required).
+2. During setup, keep **"Use Lumen for the Print Screen (PrtSc) key"** checked (uninstalling automatically restores Windows Snipping Tool), or toggle it manually in Windows **Settings → Accessibility → Keyboard**.
 3. Press **`PrtSc`** anytime — Lumen stays quietly in the system tray and trims idle working-set RAM after captures.
 
 ## Highlights
 
-- **Instant capture overlay.** Captures desktop framebuffers immediately without blocking on GPU duplication timeouts, complete with a floating top mode bar (`Region`, `Window`, `Full`, `Scroll`, `Pull Text`, `● MP4`, `● GIF`), single-canvas `11×11` pixel loupe, `#HEX` eyedropper (`C`), and quick action bar.
-- **Floating corner stack & always-on-top pins.** Keep up to 4 recent captures tucked into any screen corner with native OLE drag-and-drop (`CF_HDROP`), or pin any capture on top with smooth diagonal corner resize, `+` / `-` zoom, and scroll-wheel opacity.
-- **Beautify & Annotate Studio.** Compose with gradient, solid, transparent, or auto-matched backgrounds, aspect-ratio presets, and window frame chrome. Annotate with `Select` (drag, resize, live recolor, double-click text edit), `Arrow`, `Line`, `Rect`, `Pen`, `Highlight`, `Text`, `Step` badge, `Spotlight`, `Blur`, `Crop`, Undo/Redo, and offline **Auto-Blur Secrets**.
+- **Instant capture overlay.** Captures desktop framebuffers immediately without blocking on GPU duplication timeouts, complete with a floating top mode bar (`Region`, `Full`, `Scroll`, `Pull Text`, `● MP4`, `● GIF`), adjustable 8-handle region fine-tuning, optional **Instant Copy on Release**, single-canvas `11×11` pixel loupe, `#HEX` eyedropper (`C`), and quick action bar.
+- **Floating corner stack & always-on-top pins.** Keep up to 4 recent captures tucked into any screen corner, or pin any capture on top with smooth `-` / `+` and scroll-wheel zoom (anchored in place) plus `Ctrl + Scroll` opacity.
+- **Beautify & Annotate Studio.** Opens with your raw screenshot by default; toggle **Beautify Frame** or apply one-click **Style Presets** (*Nocturne Card*, *Docs*, *Minimal*, *Clean Window*, or your own saved custom presets), and export as `PNG`, `JPG`, or `WebP`. Annotate with `Select` (drag, resize, live recolor, double-click text edit), `Arrow`, `Line`, `Rect`, `Pen`, `Highlight`, `Text` (with separate wrap-width edge & font-size corner handles), `Step` badge, `Spotlight`, `Blur`, `Crop`, Undo/Redo, and offline **Auto-Blur Secrets**.
 - **Pull Text (offline OCR).** Extract text from any screen region using native `Windows.Media.Ocr` with automatic dark-mode inversion retry and punctuation cleanup.
-- **Native MP4 & GIF recording.** Hardware/software H.264 `MP4` with WASAPI system audio + microphone muxed as AAC (toggleable `Sys`/`Mic` right on the HUD) and adaptive 255-color median-cut + Floyd-Steinberg delta-frame animated `GIF89a`, with a live click-through capture border, optional `3s`/`5s` countdown, and automatic `CF_HDROP` clipboard copy + corner Done card.
-- **Delayed capture, scrolling stitch, history & settings.** Includes `3s` / `5s` countdown timers, vertical scrolling capture stitching, a local Capture History Gallery, and a native Settings window backed by live hot-reloaded `%APPDATA%\lumen\config.toml`.
+- **Native MP4 & GIF recording.** Hardware/software H.264 `MP4` with selectable WASAPI output/microphone devices muxed as AAC (toggleable `Sys`/`Mic` right on the HUD), optional **Click Ripples**, adaptive 255-color `GIF89a`, and a post-recording **GIF Preview & Trim** window for clipping start/end frames before copying.
+- **Custom global hotkeys, scrolling stitch, history & settings.** Configure global hotkeys in Settings for Full Screen, Pull Text (OCR), Record MP4, Record GIF, and Scrolling Capture; stop/cancel scrolling captures anytime via `Space` / `Esc` / right-click / mouse jiggle / HUD buttons; browse Capture History; and hot-reload `%APPDATA%\lumen\config.toml`.
 - **Single-binary simplicity.** Statically linked CRT (`+crt-static`), pure Win32 tray & global hook threads, and automatic idle RAM trimming.
 
 ## Shortcuts
@@ -52,13 +52,15 @@
 | Global | `PrtSc` | Capture Region (ignored while overlay is open) |
 | Global | `Alt + PrtSc` | Capture Window |
 | Global | `Shift + PrtSc` | Pull Text (OCR) |
-| Global | `Alt + Shift + S` | Fallback capture hotkey |
+| Global | `Alt + Shift + S` | Fallback capture hotkey (configurable + optional Full Screen / OCR / MP4 / GIF / Scroll hotkeys in Settings) |
 | Overlay | `F` or `Ctrl + A` | Select full monitor |
 | Overlay | `C` | Copy hovered pixel `#HEX` color |
 | Overlay | `Enter` or `Ctrl + C` | Copy active selection |
 | Overlay | `Ctrl + S` | Save active selection |
 | Overlay | `Esc` or Right-click | Cancel overlay |
-| Pin Window | `+` / `-` or Mouse Wheel | Zoom / Adjust opacity |
+| Scroll Capture | `Space` / Right-click / Mouse jiggle | Stop & stitch immediately |
+| Scroll Capture | `Esc` | Cancel scroll capture |
+| Pin Window | `+` / `-` or Mouse Wheel | Scale pin size (`Ctrl + Wheel` adjusts opacity) |
 
 ## CLI & IPC
 
@@ -69,6 +71,7 @@ A running Lumen instance owns `Local\LumenSingleInstance` and listens on `\\.\pi
 
 ```text
 --capture | --region     Open region capture overlay
+--fullscreen             Capture current monitor immediately
 --delay3  | --delay5     Start 3s or 5s delayed capture
 --window                 Capture a window
 --scroll                 Start scrolling capture
@@ -102,7 +105,7 @@ cargo test
 # Build optimized release binary (static CRT via .cargo/config.toml)
 cargo build --release
 
-# Run tests, build release binary, stage MSIX layout, and compile output\LumenSetup-0.1.0.exe
+# Run tests, build release binary, and compile output\LumenSetup-0.2.0.exe
 .\packaging\build-installer.ps1
 ```
 

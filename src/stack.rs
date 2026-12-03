@@ -35,7 +35,7 @@ use windows::core::{HRESULT, implement};
 
 use crate::beautify::{StudioTool, StudioWindow};
 use crate::capture::{
-    PhysicalRect, copy_image_to_clipboard, prompt_save_png_path, rgba_to_render_image,
+    PhysicalRect, copy_image_to_clipboard, prompt_save_png_path_sta, rgba_to_render_image,
     save_image_to_path,
 };
 use crate::config::{Config, StackCorner};
@@ -334,6 +334,7 @@ impl StackCardView {
         remove_and_reflow(self.card_id);
     }
 
+    #[allow(dead_code)]
     fn ensure_drag_file_path(&mut self) -> Result<PathBuf> {
         if let Some(ref existing) = self.saved_path {
             if existing.exists() {
@@ -350,6 +351,7 @@ impl StackCardView {
         Ok(temp_path)
     }
 
+    #[allow(dead_code)]
     fn on_mouse_down(
         &mut self,
         event: &MouseDownEvent,
@@ -361,6 +363,7 @@ impl StackCardView {
         }
     }
 
+    #[allow(dead_code)]
     fn on_mouse_move(
         &mut self,
         event: &MouseMoveEvent,
@@ -377,15 +380,11 @@ impl StackCardView {
         }
 
         self.drag_origin = None;
-        self.dragging = true;
-        match self.ensure_drag_file_path().and_then(|p| start_file_drag(&p)) {
-            Ok(()) => self.toast = Some("Shared".into()),
-            Err(err) => self.toast = Some(format!("Drag error: {err}")),
-        }
         self.dragging = false;
         cx.notify();
     }
 
+    #[allow(dead_code)]
     fn on_mouse_up(
         &mut self,
         event: &MouseUpEvent,
@@ -404,7 +403,7 @@ impl Render for StackCardView {
         let hint = self
             .toast
             .clone()
-            .unwrap_or_else(|| format!("Drag to share  •  {dims}"));
+            .unwrap_or_else(|| format!("Captured  •  {dims}"));
 
         let action_btn = |id: &'static str, label: &'static str, accent: bool| {
             div()
@@ -449,9 +448,6 @@ impl Render for StackCardView {
                 this.hovered = *hovered;
                 cx.notify();
             }))
-            .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
-            .on_mouse_move(cx.listener(Self::on_mouse_move))
-            .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .child(
                 div()
                     .relative()
@@ -519,21 +515,31 @@ impl Render for StackCardView {
                         .child(action_btn("stack-save", "Save", false).on_click(cx.listener(
                             |this, _, _, cx| {
                                 this.dragging = true;
-                                if let Some(chosen) =
-                                    prompt_save_png_path(&this.config.save_dir, None)
-                                {
-                                    match save_image_to_path(&this.image, &chosen) {
-                                        Ok(path) => {
-                                            this.saved_path = Some(path);
-                                            this.toast = Some("Saved".into());
+                                let save_dir = this.config.save_dir.clone();
+                                let img = this.image.clone();
+                                cx.spawn(async move |this, cx| {
+                                    let chosen = cx
+                                        .background_executor()
+                                        .spawn(async move { prompt_save_png_path_sta(save_dir) })
+                                        .await;
+                                    let save_res =
+                                        chosen.map(|path| save_image_to_path(&img, &path));
+                                    let _ = this.update(cx, |card, cx| {
+                                        match save_res {
+                                            Some(Ok(path)) => {
+                                                card.saved_path = Some(path);
+                                                card.toast = Some("Saved".into());
+                                            }
+                                            Some(Err(err)) => {
+                                                card.toast = Some(format!("Save failed: {err}"));
+                                            }
+                                            None => {}
                                         }
-                                        Err(err) => {
-                                            this.toast = Some(format!("Save failed: {err}"))
-                                        }
-                                    }
-                                }
-                                this.dragging = false;
-                                cx.notify();
+                                        card.dragging = false;
+                                        cx.notify();
+                                    });
+                                })
+                                .detach();
                             },
                         )))
                         .child(action_btn("stack-beautify", "Edit", false).on_click(
@@ -722,12 +728,14 @@ impl IDropSource_Impl for SimpleDropSource_Impl {
 }
 
 /// Initiates a synchronous Win32 OLE `CF_HDROP` drag-and-drop operation for `path`.
+#[allow(dead_code)]
 pub fn start_file_drag(path: &Path) -> Result<()> {
     let data_obj: IDataObject = FileDropDataObject::new(path)?.into();
     let drop_source: IDropSource = SimpleDropSource.into();
 
     unsafe {
         let ole_init = OleInitialize(None);
+        let did_init = ole_init.is_ok();
         if let Err(ref err) = ole_init {
             if err.code() != S_FALSE {
                 return Err(anyhow!("OleInitialize failed: {err:?}"));
@@ -736,7 +744,9 @@ pub fn start_file_drag(path: &Path) -> Result<()> {
 
         let mut effect = DROPEFFECT(0);
         let hr = DoDragDrop(&data_obj, &drop_source, DROPEFFECT_COPY, &mut effect);
-        OleUninitialize();
+        if did_init {
+            OleUninitialize();
+        }
 
         if hr == DRAGDROP_S_DROP || hr == DRAGDROP_S_CANCEL || hr == S_OK {
             Ok(())

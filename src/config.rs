@@ -19,6 +19,37 @@ pub enum StackCorner {
     TopLeft,
 }
 
+/// User-saved Beautify Studio preset stored in `config.toml`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CustomBeautifyPreset {
+    pub name: String,
+    pub gradient: String,
+    pub aspect: String,
+    pub padding: u32,
+    pub corner_radius: u32,
+    pub shadow_enabled: bool,
+    pub shadow_intensity_pct: u32,
+    pub inner_border: bool,
+    pub window_frame: bool,
+}
+
+impl Default for CustomBeautifyPreset {
+    fn default() -> Self {
+        Self {
+            name: "Custom".to_owned(),
+            gradient: "carbon-dark".to_owned(),
+            aspect: "auto".to_owned(),
+            padding: 48,
+            corner_radius: 14,
+            shadow_enabled: true,
+            shadow_intensity_pct: 55,
+            inner_border: true,
+            window_frame: false,
+        }
+    }
+}
+
 /// Persistent Lumen configuration stored in `%APPDATA%\lumen\config.toml`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -27,8 +58,14 @@ pub struct Config {
     pub replace_print_screen: bool,
     pub start_with_windows: bool,
     pub fallback_hotkey: String,
+    pub hotkey_fullscreen: String,
+    pub hotkey_ocr: String,
+    pub hotkey_record_mp4: String,
+    pub hotkey_record_gif: String,
+    pub hotkey_scroll: String,
     pub save_dir: PathBuf,
     pub auto_copy: bool,
+    pub instant_copy_on_release: bool,
     pub stack_corner: StackCorner,
     pub stack_timeout_secs: u64,
     pub history_limit: usize,
@@ -38,6 +75,11 @@ pub struct Config {
     pub record_system_audio: bool,
     pub record_microphone: bool,
     pub record_countdown_secs: u64,
+    pub record_click_ripples: bool,
+    pub audio_output_device: Option<String>,
+    pub audio_input_device: Option<String>,
+    pub gif_trim_after_record: bool,
+    pub custom_beautify_presets: Vec<CustomBeautifyPreset>,
 }
 
 impl Default for Config {
@@ -47,8 +89,14 @@ impl Default for Config {
             replace_print_screen: true,
             start_with_windows: false,
             fallback_hotkey: "Alt+Shift+S".to_owned(),
+            hotkey_fullscreen: String::new(),
+            hotkey_ocr: String::new(),
+            hotkey_record_mp4: String::new(),
+            hotkey_record_gif: String::new(),
+            hotkey_scroll: String::new(),
             save_dir: default_save_dir(),
             auto_copy: true,
+            instant_copy_on_release: false,
             stack_corner: StackCorner::BottomRight,
             stack_timeout_secs: 6,
             history_limit: 30,
@@ -58,6 +106,11 @@ impl Default for Config {
             record_system_audio: true,
             record_microphone: false,
             record_countdown_secs: 0,
+            record_click_ripples: false,
+            audio_output_device: None,
+            audio_input_device: None,
+            gif_trim_after_record: true,
+            custom_beautify_presets: Vec::new(),
         }
     }
 }
@@ -168,6 +221,7 @@ mod tests {
             record_system_audio: false,
             record_microphone: true,
             record_countdown_secs: 3,
+            ..Config::default()
         };
         let toml_str = toml::to_string_pretty(&cfg).expect("serialize");
         let parsed: Config = toml::from_str(&toml_str).expect("deserialize");

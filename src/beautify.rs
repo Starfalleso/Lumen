@@ -16,10 +16,11 @@ use windows::Win32::Foundation::HWND;
 
 use crate::annotate::{Annotation, AnnotationHistory, apply_annotations};
 use crate::capture::{
-    self, PhysicalRect, apply_rounded_corner_alpha_mask, copy_image_to_clipboard,
-    copy_text_to_clipboard, prompt_save_png_path, rgba_to_render_image, save_image_to_path,
+    self, ExportImageFormat, PhysicalRect, apply_rounded_corner_alpha_mask,
+    copy_image_to_clipboard, copy_text_to_clipboard, prompt_save_image_path_sta,
+    rgba_to_render_image, save_image_to_path,
 };
-use crate::config::Config;
+use crate::config::{Config, CustomBeautifyPreset};
 use crate::ocr;
 use crate::pin::PinWindow;
 use crate::stack::CornerStack;
@@ -94,6 +95,26 @@ impl AspectPreset {
             AspectPreset::Ratio9x16 => "9:16",
         }
     }
+
+    pub fn slug(self) -> &'static str {
+        match self {
+            AspectPreset::Auto => "auto",
+            AspectPreset::Ratio16x9 => "16:9",
+            AspectPreset::Ratio4x3 => "4:3",
+            AspectPreset::Ratio1x1 => "1:1",
+            AspectPreset::Ratio9x16 => "9:16",
+        }
+    }
+
+    pub fn from_slug(s: &str) -> Self {
+        match s {
+            "16:9" => AspectPreset::Ratio16x9,
+            "4:3" => AspectPreset::Ratio4x3,
+            "1:1" => AspectPreset::Ratio1x1,
+            "9:16" => AspectPreset::Ratio9x16,
+            _ => AspectPreset::Auto,
+        }
+    }
 }
 
 /// Curated background gradient presets + screenshot Auto-Match + Solid/Transparent.
@@ -122,6 +143,34 @@ impl GradientPreset {
             GradientPreset::SolidLight => "Light",
             GradientPreset::Transparent => "Clear",
             GradientPreset::AutoMatch => "Auto-Match",
+        }
+    }
+
+    pub fn slug(self) -> &'static str {
+        match self {
+            GradientPreset::CarbonDark => "carbon-dark",
+            GradientPreset::TokyoNight => "tokyo-night",
+            GradientPreset::CatppuccinMocha => "catppuccin-mocha",
+            GradientPreset::NocturneViolet => "nocturne-violet",
+            GradientPreset::Obsidian => "obsidian",
+            GradientPreset::SolidSlate => "solid-slate",
+            GradientPreset::SolidLight => "solid-light",
+            GradientPreset::Transparent => "transparent",
+            GradientPreset::AutoMatch => "auto-match",
+        }
+    }
+
+    pub fn from_slug(s: &str) -> Self {
+        match s {
+            "tokyo-night" => GradientPreset::TokyoNight,
+            "catppuccin-mocha" => GradientPreset::CatppuccinMocha,
+            "nocturne-violet" => GradientPreset::NocturneViolet,
+            "obsidian" => GradientPreset::Obsidian,
+            "solid-slate" => GradientPreset::SolidSlate,
+            "solid-light" => GradientPreset::SolidLight,
+            "transparent" => GradientPreset::Transparent,
+            "auto-match" => GradientPreset::AutoMatch,
+            _ => GradientPreset::CarbonDark,
         }
     }
 
@@ -157,7 +206,7 @@ pub struct BeautifySettings {
 impl Default for BeautifySettings {
     fn default() -> Self {
         Self {
-            enabled: true,
+            enabled: false,
             gradient: GradientPreset::CarbonDark,
             aspect: AspectPreset::Auto,
             padding: 48,
@@ -369,21 +418,27 @@ fn prepend_window_chrome(annotated: RgbaImage, chrome_h: u32) -> RgbaImage {
     out
 }
 
-/// Renders the final annotated and beautified `RgbaImage`.
-pub fn render_beautified(
+/// Identity of a rendered static background (gradient + shadow) so Studio can reuse it
+/// across drag-time preview rebuilds instead of recomputing ~1M pixels per mouse move.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BgKey {
+    layout: CanvasLayout,
+    gradient: GradientPreset,
+    shadow_enabled: bool,
+    shadow_bits: u32,
+    padding: u32,
+    corner_radius: u32,
+}
+
+/// Cached static background keyed by `BgKey`. Must be cleared whenever the source image changes
+/// (crop / reset) because `GradientPreset::AutoMatch` samples the source pixels.
+pub type BgCache = Option<(BgKey, RgbaImage)>;
+
+fn build_background(
     source: &RgbaImage,
     settings: &BeautifySettings,
-    annotations: &[Annotation],
+    layout: &CanvasLayout,
 ) -> RgbaImage {
-    let annotated = apply_annotations(source, annotations);
-    if !settings.enabled {
-        return annotated;
-    }
-
-    let chrome_h = window_chrome_height(annotated.height(), settings);
-    let framed = prepend_window_chrome(annotated, chrome_h);
-
-    let layout = compute_canvas_layout(framed.width(), framed.height(), settings);
     let mut canvas = if settings.gradient == GradientPreset::Transparent {
         RgbaImage::from_pixel(layout.canvas_w, layout.canvas_h, Rgba([0, 0, 0, 0]))
     } else {
@@ -402,6 +457,51 @@ pub fn render_beautified(
             settings.shadow_intensity,
         );
     }
+    canvas
+}
+
+/// Renders the final annotated and beautified `RgbaImage`.
+pub fn render_beautified(
+    source: &RgbaImage,
+    settings: &BeautifySettings,
+    annotations: &[Annotation],
+) -> RgbaImage {
+    let mut cache: BgCache = None;
+    render_beautified_cached(source, settings, annotations, &mut cache)
+}
+
+/// Same as `render_beautified`, but reuses/updates `cache` for the static gradient + shadow.
+pub fn render_beautified_cached(
+    source: &RgbaImage,
+    settings: &BeautifySettings,
+    annotations: &[Annotation],
+    cache: &mut BgCache,
+) -> RgbaImage {
+    let annotated = apply_annotations(source, annotations);
+    if !settings.enabled {
+        return annotated;
+    }
+
+    let chrome_h = window_chrome_height(annotated.height(), settings);
+    let framed = prepend_window_chrome(annotated, chrome_h);
+
+    let layout = compute_canvas_layout(framed.width(), framed.height(), settings);
+    let key = BgKey {
+        layout,
+        gradient: settings.gradient,
+        shadow_enabled: settings.shadow_enabled,
+        shadow_bits: settings.shadow_intensity.to_bits(),
+        padding: settings.padding,
+        corner_radius: settings.corner_radius,
+    };
+    if !cache.as_ref().is_some_and(|(k, _)| *k == key) {
+        let bg = build_background(source, settings, &layout);
+        *cache = Some((key, bg));
+    }
+    let mut canvas = cache
+        .as_ref()
+        .map(|(_, img)| img.clone())
+        .expect("background cache populated");
 
     let mut card = if layout.card_w != framed.width() || layout.card_h != framed.height() {
         image::imageops::resize(&framed, layout.card_w, layout.card_h, FilterType::Triangle)
@@ -512,38 +612,40 @@ fn draw_soft_shadow(
 }
 
 fn composite_over(dst: &mut RgbaImage, src: &RgbaImage, ox: u32, oy: u32) {
-    let dw = dst.width();
-    let dh = dst.height();
-    for sy in 0..src.height() {
-        let dy = oy + sy;
-        if dy >= dh {
-            break;
-        }
-        for sx in 0..src.width() {
-            let dx = ox + sx;
-            if dx >= dw {
-                break;
-            }
-            let sp = src.get_pixel(sx, sy).0;
-            if sp[3] == 255 {
-                dst.put_pixel(dx, dy, Rgba(sp));
-            } else if sp[3] > 0 {
-                let sa = sp[3] as f32 / 255.0;
-                let dp = dst.get_pixel_mut(dx, dy);
-                let da = dp.0[3] as f32 / 255.0;
+    let dw = dst.width() as usize;
+    let dh = dst.height() as usize;
+    let sw = src.width() as usize;
+    let sh = src.height() as usize;
+    let (ox, oy) = (ox as usize, oy as usize);
+    if ox >= dw || oy >= dh || sw == 0 || sh == 0 {
+        return;
+    }
+    let copy_w = sw.min(dw - ox);
+    let rows = sh.min(dh - oy);
+    let src_raw = src.as_raw();
+    let dst_raw: &mut [u8] = &mut *dst;
+
+    for sy in 0..rows {
+        let s_start = sy * sw * 4;
+        let s_row = &src_raw[s_start..s_start + copy_w * 4];
+        let d_start = ((oy + sy) * dw + ox) * 4;
+        let d_row = &mut dst_raw[d_start..d_start + copy_w * 4];
+        for (sp, dp) in s_row.chunks_exact(4).zip(d_row.chunks_exact_mut(4)) {
+            let a = sp[3];
+            if a == 255 {
+                dp.copy_from_slice(sp);
+            } else if a > 0 {
+                let sa = a as f32 / 255.0;
+                let da = dp[3] as f32 / 255.0;
                 let out_a = sa + da * (1.0 - sa);
                 if out_a > 0.001 {
                     let inv_sa = 1.0 - sa;
-                    dp.0[0] = ((sp[0] as f32 * sa + dp.0[0] as f32 * da * inv_sa) / out_a)
-                        .round()
-                        .clamp(0.0, 255.0) as u8;
-                    dp.0[1] = ((sp[1] as f32 * sa + dp.0[1] as f32 * da * inv_sa) / out_a)
-                        .round()
-                        .clamp(0.0, 255.0) as u8;
-                    dp.0[2] = ((sp[2] as f32 * sa + dp.0[2] as f32 * da * inv_sa) / out_a)
-                        .round()
-                        .clamp(0.0, 255.0) as u8;
-                    dp.0[3] = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
+                    for ch in 0..3 {
+                        dp[ch] = ((sp[ch] as f32 * sa + dp[ch] as f32 * da * inv_sa) / out_a)
+                            .round()
+                            .clamp(0.0, 255.0) as u8;
+                    }
+                    dp[3] = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
                 }
             }
         }
@@ -669,15 +771,13 @@ impl StudioWindow {
         };
 
         let handle = cx.open_window(opts, move |window, cx| {
-            let mut hwnd_val = 0isize;
             if let Ok(raw) = HasWindowHandle::window_handle(window) {
                 if let RawWindowHandle::Win32(win32) = raw.as_raw() {
                     let hwnd = HWND(win32.hwnd.get() as *mut _);
-                    hwnd_val = hwnd.0 as isize;
                     win_window::install_settingchange_guard(hwnd);
                 }
             }
-            let view = cx.new(|cx| StudioView::new(image, initial_tool, hwnd_val, config, cx));
+            let view = cx.new(|cx| StudioView::new(image, initial_tool, config, cx));
             let focus_handle = view.read(cx).focus_handle.clone();
             window.focus(&focus_handle);
             view
@@ -736,6 +836,7 @@ struct ResizeTextDrag {
     origin_x: f32,
     start_y: f32,
     start_scale: u32,
+    width_only: bool,
     snapshot_saved: bool,
 }
 
@@ -752,7 +853,6 @@ struct StudioView {
     preview_source: RgbaImage,
     preview_scale: f32,
     is_cropped: bool,
-    hwnd: isize,
     settings: BeautifySettings,
     history: AnnotationHistory,
     tool: StudioTool,
@@ -761,6 +861,8 @@ struct StudioView {
     text_scale: u32,
     text_box_width: Option<f32>,
     preview_image: Arc<RenderImage>,
+    preview_dirty: bool,
+    bg_cache: BgCache,
     canvas_img_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     config: Config,
     palette: ThemePalette,
@@ -772,6 +874,7 @@ struct StudioView {
     endpoint_drag: Option<EndpointDrag>,
     selected_annotation: Option<usize>,
     pending_text: Option<PendingText>,
+    export_format: ExportImageFormat,
     toast: Option<String>,
 }
 
@@ -797,7 +900,6 @@ impl StudioView {
     fn new(
         full_source: RgbaImage,
         initial_tool: StudioTool,
-        hwnd: isize,
         config: Config,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -812,15 +914,16 @@ impl StudioView {
             preview_source,
             preview_scale,
             is_cropped: false,
-            hwnd,
             settings,
             history: AnnotationHistory::default(),
             tool: initial_tool,
             stroke_preset: StrokePreset::Medium,
-            active_color: [248, 113, 113, 255],
+            active_color: [248, 250, 252, 255],
             text_scale: 3,
             text_box_width: None,
             preview_image: Arc::new(RenderImage::new(smallvec::SmallVec::new())),
+            preview_dirty: false,
+            bg_cache: None,
             canvas_img_bounds: Rc::new(Cell::new(None)),
             config,
             palette,
@@ -832,6 +935,7 @@ impl StudioView {
             endpoint_drag: None,
             selected_annotation: None,
             pending_text: None,
+            export_format: ExportImageFormat::Png,
             toast: None,
         };
         view.rebuild_preview(None);
@@ -1089,9 +1193,19 @@ impl StudioView {
                 });
                 match ann {
                     Annotation::Text { .. } => {
+                        // Right-edge wrap width handle
                         list.push(Annotation::Rect {
-                            x: (bx + bw - 2.0) * sc,
-                            y: (by + bh - 2.0) * sc,
+                            x: (bx + bw + 6.0) * sc - 5.0,
+                            y: (by + bh * 0.5) * sc - 5.0,
+                            w: 10.0,
+                            h: 10.0,
+                            color: [255, 255, 255, 255],
+                            thickness: 2.5,
+                        });
+                        // Bottom-right corner font-size & width handle
+                        list.push(Annotation::Rect {
+                            x: (bx + bw + 6.0) * sc - 5.0,
+                            y: (by + bh + 6.0) * sc - 5.0,
                             w: 10.0,
                             h: 10.0,
                             color: [56, 189, 248, 255],
@@ -1118,10 +1232,22 @@ impl StudioView {
         list
     }
 
+    /// Defers the preview rebuild to the next render so a burst of mouse-move events between two
+    /// frames costs one rebuild instead of one per event.
+    fn mark_preview_dirty(&mut self) {
+        self.preview_dirty = true;
+    }
+
     fn rebuild_preview(&mut self, window: Option<&mut Window>) {
+        self.preview_dirty = false;
         let preview_settings = self.scaled_settings_for_preview();
         let preview_anns = self.scaled_annotations_for_preview();
-        let rendered = render_beautified(&self.preview_source, &preview_settings, &preview_anns);
+        let rendered = render_beautified_cached(
+            &self.preview_source,
+            &preview_settings,
+            &preview_anns,
+            &mut self.bg_cache,
+        );
         let new_image = rgba_to_render_image(&rendered);
         let old = std::mem::replace(&mut self.preview_image, new_image);
         if let Some(window) = window {
@@ -1338,6 +1464,7 @@ impl StudioView {
         self.full_source = image::imageops::crop_imm(&self.full_source, rx, ry, rw, rh).to_image();
         let (ps, pscale) = Self::compute_preview(&self.full_source);
         self.preview_source = ps;
+        self.bg_cache = None;
         self.preview_scale = pscale;
         if rx > 0 || ry > 0 {
             self.history.save_undo_snapshot();
@@ -1358,6 +1485,7 @@ impl StudioView {
         self.full_source = self.original_source.clone();
         let (ps, pscale) = Self::compute_preview(&self.full_source);
         self.preview_source = ps;
+        self.bg_cache = None;
         self.preview_scale = pscale;
         self.is_cropped = false;
         self.toast = Some("Restored original uncropped image".into());
@@ -1422,6 +1550,7 @@ impl StudioView {
                     scale: pending.scale,
                     max_width: pending.max_width,
                 });
+                self.selected_annotation = self.history.items().len().checked_sub(1);
             }
             self.rebuild_preview(window);
         }
@@ -1489,27 +1618,43 @@ impl StudioView {
 
     fn export_save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.commit_pending_text(Some(window));
-        let owner = if self.hwnd != 0 { Some(self.hwnd) } else { None };
-        let Some(chosen) = prompt_save_png_path(&self.config.save_dir, owner) else {
-            return;
-        };
         let out = self.render_full_output();
-        if self.config.auto_copy {
-            let _ = copy_image_to_clipboard(&out);
-        }
-        match save_image_to_path(&out, &chosen) {
-            Ok(path) => {
-                let cfg = self.config.clone();
-                self.close_studio(window);
-                App::defer(cx, move |cx| {
-                    let _ = CornerStack::push(out, Some(path), cfg, cx);
-                });
+        let cfg = self.config.clone();
+        let save_dir = cfg.save_dir.clone();
+        let format = self.export_format;
+        let window_handle = Window::window_handle(window);
+        cx.spawn(async move |this, cx| {
+            let chosen = cx
+                .background_executor()
+                .spawn(async move { prompt_save_image_path_sta(save_dir, format) })
+                .await;
+            let Some(chosen) = chosen else {
+                return;
+            };
+            if cfg.auto_copy {
+                let _ = copy_image_to_clipboard(&out);
             }
-            Err(err) => {
-                self.toast = Some(format!("Save failed: {err}"));
-                cx.notify();
+            match save_image_to_path(&out, &chosen) {
+                Ok(path) => {
+                    let cfg_for_stack = cfg.clone();
+                    let _ = window_handle.update(cx, |_, window, cx| {
+                        let _ = this.update(cx, |view, _| {
+                            view.close_studio(window);
+                        });
+                    });
+                    let _ = cx.update(|cx| {
+                        let _ = CornerStack::push(out, Some(path), cfg_for_stack, cx);
+                    });
+                }
+                Err(err) => {
+                    let _ = this.update(cx, |view, cx| {
+                        view.toast = Some(format!("Save failed: {err}"));
+                        cx.notify();
+                    });
+                }
             }
-        }
+        })
+        .detach();
     }
 
     fn export_pin(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1523,6 +1668,7 @@ impl StudioView {
     }
 
     fn close_studio(&self, window: &mut Window) {
+        win_window::release_mouse_capture();
         if self.preview_image.frame_count() > 0 {
             let _ = window.drop_image(self.preview_image.clone());
         }
@@ -1550,6 +1696,11 @@ impl StudioView {
         if event.button != MouseButton::Left {
             return;
         }
+        if let Ok(raw) = HasWindowHandle::window_handle(window) {
+            if let RawWindowHandle::Win32(win32) = raw.as_raw() {
+                win_window::capture_mouse(HWND(win32.hwnd.get() as *mut _));
+            }
+        }
         let Some((sx, sy)) = self.window_pos_to_source(event.position, window) else {
             return;
         };
@@ -1570,8 +1721,90 @@ impl StudioView {
                 self.rebuild_preview(Some(window));
                 cx.notify();
             }
-            StudioTool::Text
-            | StudioTool::Arrow
+            StudioTool::Text => {
+                // Allow resizing/moving/editing an existing text box directly while in Text tool.
+                if let Some(sel_idx) = self.selected_annotation {
+                    if let Some(Annotation::Text { scale, .. }) = self.history.items().get(sel_idx) {
+                        let ann = &self.history.items()[sel_idx];
+                        let (bx, by, bw, bh) = ann.bounding_box();
+                        let handle_tol = 18.0 * self.stroke_scale();
+                        let near_right = (sx - (bx + bw + 6.0)).abs() <= handle_tol
+                            && (sy - (by + bh * 0.5)).abs() <= handle_tol;
+                        let near_corner = (sx - (bx + bw + 6.0)).abs() <= handle_tol
+                            && (sy - (by + bh + 6.0)).abs() <= handle_tol;
+                        if near_right || near_corner {
+                            self.resize_text_drag = Some(ResizeTextDrag {
+                                index: sel_idx,
+                                origin_x: bx,
+                                start_y: sy,
+                                start_scale: *scale,
+                                width_only: near_right && !near_corner,
+                                snapshot_saved: false,
+                            });
+                            cx.notify();
+                            return;
+                        }
+                    }
+                }
+                let tol = 14.0 * self.stroke_scale();
+                if let Some((idx, _)) = self
+                    .history
+                    .items()
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .find(|(_, ann)| matches!(ann, Annotation::Text { .. }) && ann.hit_test(sx, sy, tol))
+                {
+                    if event.click_count >= 2 {
+                        if let Some(Annotation::Text {
+                            x,
+                            y,
+                            text,
+                            color,
+                            scale,
+                            max_width,
+                        }) = self.history.items().get(idx).cloned()
+                        {
+                            self.history.remove(idx);
+                            self.selected_annotation = None;
+                            self.move_drag = None;
+                            self.active_color = color;
+                            self.text_scale = scale;
+                            self.text_box_width = max_width;
+                            self.pending_text = Some(PendingText {
+                                x,
+                                y,
+                                buffer: text,
+                                scale,
+                                max_width,
+                            });
+                            self.rebuild_preview(Some(window));
+                            cx.notify();
+                            return;
+                        }
+                    }
+                    self.selected_annotation = Some(idx);
+                    self.move_drag = Some(MoveAnnotationDrag {
+                        index: idx,
+                        last_x: sx,
+                        last_y: sy,
+                        snapshot_saved: false,
+                    });
+                    self.rebuild_preview(Some(window));
+                    cx.notify();
+                    return;
+                }
+
+                self.selected_annotation = None;
+                self.drag_shape = Some(DragShape {
+                    start_x: sx,
+                    start_y: sy,
+                    curr_x: sx,
+                    curr_y: sy,
+                });
+                cx.notify();
+            }
+            StudioTool::Arrow
             | StudioTool::Line
             | StudioTool::Rect
             | StudioTool::Spotlight
@@ -1599,19 +1832,25 @@ impl StudioView {
                             let ann = &self.history.items()[sel_idx];
                             let (bx, by, bw, bh) = ann.bounding_box();
                             let handle_tol = 18.0 * self.stroke_scale();
-                            if (sx - (bx + bw)).abs() <= handle_tol
-                                && (sy - (by + bh)).abs() <= handle_tol
-                            {
+                            let near_right = (sx - (bx + bw + 6.0)).abs() <= handle_tol
+                                && (sy - (by + bh * 0.5)).abs() <= handle_tol;
+                            let near_corner = (sx - (bx + bw + 6.0)).abs() <= handle_tol
+                                && (sy - (by + bh + 6.0)).abs() <= handle_tol;
+                            if near_right || near_corner {
+                                let width_only = near_right && !near_corner;
                                 self.resize_text_drag = Some(ResizeTextDrag {
                                     index: sel_idx,
                                     origin_x: bx,
                                     start_y: sy,
                                     start_scale: *scale,
+                                    width_only,
                                     snapshot_saved: false,
                                 });
-                                self.toast = Some(
-                                    "Dragging corner — adjust text box width & size".into(),
-                                );
+                                self.toast = Some(if width_only {
+                                    "Dragging edge — adjust text wrap width".into()
+                                } else {
+                                    "Dragging corner — adjust text box width & size".into()
+                                });
                                 cx.notify();
                                 return;
                             }
@@ -1739,7 +1978,7 @@ impl StudioView {
                 if let Some(ann) = self.history.get_mut(epd.index) {
                     ann.set_endpoint(epd.which, sx, sy);
                 }
-                self.rebuild_preview(Some(window));
+                self.mark_preview_dirty();
                 cx.notify();
             }
             return;
@@ -1752,8 +1991,12 @@ impl StudioView {
                     rtd.snapshot_saved = true;
                 }
                 let next_w = (sx - rtd.origin_x).clamp(80.0, 900.0);
-                let scale_delta = ((sy - rtd.start_y) / 28.0).round() as i32;
-                let next_scale = (rtd.start_scale as i32 + scale_delta).clamp(1, 6) as u32;
+                let next_scale = if rtd.width_only {
+                    rtd.start_scale
+                } else {
+                    let scale_delta = ((sy - rtd.start_y) / 24.0).round() as i32;
+                    (rtd.start_scale as i32 + scale_delta).clamp(1, 6) as u32
+                };
                 self.resize_text_drag = Some(rtd);
                 self.text_box_width = Some(next_w);
                 self.text_scale = next_scale;
@@ -1763,10 +2006,12 @@ impl StudioView {
                     ..
                 }) = self.history.get_mut(rtd.index)
                 {
-                    *scale = next_scale;
+                    if !rtd.width_only {
+                        *scale = next_scale;
+                    }
                     *max_width = Some(next_w);
                 }
-                self.rebuild_preview(Some(window));
+                self.mark_preview_dirty();
                 cx.notify();
             }
             return;
@@ -1787,7 +2032,7 @@ impl StudioView {
                     if let Some(ann) = self.history.get_mut(mv.index) {
                         ann.translate(dx, dy);
                     }
-                    self.rebuild_preview(Some(window));
+                    self.mark_preview_dirty();
                     cx.notify();
                 }
             }
@@ -1802,7 +2047,7 @@ impl StudioView {
                     .is_none_or(|&(lx, ly)| ((sx - lx).powi(2) + (sy - ly).powi(2)).sqrt() >= 2.5);
                 if should_push {
                     self.freehand_points.push((sx, sy));
-                    self.rebuild_preview(Some(window));
+                    self.mark_preview_dirty();
                     cx.notify();
                 }
             }
@@ -1817,7 +2062,7 @@ impl StudioView {
                 drag.curr_x = sx;
                 drag.curr_y = sy;
             }
-            self.rebuild_preview(Some(window));
+            self.mark_preview_dirty();
             cx.notify();
         }
     }
@@ -1831,6 +2076,7 @@ impl StudioView {
         if event.button != MouseButton::Left {
             return;
         }
+        win_window::release_mouse_capture();
         self.move_drag = None;
         self.resize_text_drag = None;
         self.endpoint_drag = None;
@@ -2005,7 +2251,10 @@ impl StudioView {
 }
 
 impl Render for StudioView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.preview_dirty {
+            self.rebuild_preview(Some(window));
+        }
         let tools = [
             (StudioTool::Select, "Select"),
             (StudioTool::Arrow, "Arrow"),
@@ -2181,6 +2430,21 @@ impl Render for StudioView {
                                         this.export_pin(window, cx);
                                     }),
                                 ),
+                            )
+                            .child(
+                                chip(
+                                    "btn-studio-fmt".into(),
+                                    SharedString::from(self.export_format.label()),
+                                    false,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.export_format = match this.export_format {
+                                        ExportImageFormat::Png => ExportImageFormat::Jpg,
+                                        ExportImageFormat::Jpg => ExportImageFormat::WebP,
+                                        ExportImageFormat::WebP => ExportImageFormat::Png,
+                                    };
+                                    cx.notify();
+                                })),
                             )
                             .child(
                                 chip("btn-studio-save".into(), "Save".into(), false).on_click(
@@ -2417,6 +2681,196 @@ impl Render for StudioView {
                             this.rebuild_preview(Some(window));
                             cx.notify();
                         })),
+                    ),
+            )
+            // One-click Style Presets (built-in + user-saved)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(self.palette.text_muted)
+                                    .child("Style Presets"),
+                            )
+                            .child(
+                                chip("preset-save-custom".into(), "+ Save".into(), false).on_click(
+                                    cx.listener(|this, _, _, cx| {
+                                        let idx = this.config.custom_beautify_presets.len() + 1;
+                                        this.config.custom_beautify_presets.push(
+                                            CustomBeautifyPreset {
+                                                name: format!("Custom {idx}"),
+                                                gradient: this.settings.gradient.slug().to_owned(),
+                                                aspect: this.settings.aspect.slug().to_owned(),
+                                                padding: this.settings.padding,
+                                                corner_radius: this.settings.corner_radius,
+                                                shadow_enabled: this.settings.shadow_enabled,
+                                                shadow_intensity_pct: (this.settings.shadow_intensity
+                                                    * 100.0)
+                                                    .round()
+                                                    as u32,
+                                                inner_border: this.settings.inner_border,
+                                                window_frame: this.settings.window_frame,
+                                            },
+                                        );
+                                        let _ = this.config.save();
+                                        this.toast = Some(format!("Saved preset Custom {idx}"));
+                                        cx.notify();
+                                    }),
+                                ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .gap_1()
+                            .children(
+                                [
+                                    (
+                                        "Nocturne Card",
+                                        BeautifySettings {
+                                            enabled: true,
+                                            gradient: GradientPreset::NocturneViolet,
+                                            aspect: AspectPreset::Auto,
+                                            padding: 56,
+                                            corner_radius: 16,
+                                            shadow_enabled: true,
+                                            shadow_intensity: 0.65,
+                                            inner_border: true,
+                                            window_frame: false,
+                                        },
+                                    ),
+                                    (
+                                        "Docs",
+                                        BeautifySettings {
+                                            enabled: true,
+                                            gradient: GradientPreset::SolidLight,
+                                            aspect: AspectPreset::Auto,
+                                            padding: 40,
+                                            corner_radius: 10,
+                                            shadow_enabled: true,
+                                            shadow_intensity: 0.30,
+                                            inner_border: true,
+                                            window_frame: false,
+                                        },
+                                    ),
+                                    (
+                                        "Minimal",
+                                        BeautifySettings {
+                                            enabled: true,
+                                            gradient: GradientPreset::SolidSlate,
+                                            aspect: AspectPreset::Auto,
+                                            padding: 24,
+                                            corner_radius: 8,
+                                            shadow_enabled: false,
+                                            shadow_intensity: 0.0,
+                                            inner_border: false,
+                                            window_frame: false,
+                                        },
+                                    ),
+                                    (
+                                        "Clean Window",
+                                        BeautifySettings {
+                                            enabled: true,
+                                            gradient: GradientPreset::CarbonDark,
+                                            aspect: AspectPreset::Auto,
+                                            padding: 48,
+                                            corner_radius: 14,
+                                            shadow_enabled: true,
+                                            shadow_intensity: 0.55,
+                                            inner_border: true,
+                                            window_frame: true,
+                                        },
+                                    ),
+                                ]
+                                .into_iter()
+                                .map(|(name, preset)| {
+                                    let active = self.settings == preset;
+                                    chip(
+                                        SharedString::from(format!("style-preset-{name}")),
+                                        SharedString::from(name),
+                                        active,
+                                    )
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.settings = preset.clone();
+                                        this.rebuild_preview(Some(window));
+                                        cx.notify();
+                                    }))
+                                }),
+                            )
+                            .children(
+                                self.config
+                                    .custom_beautify_presets
+                                    .clone()
+                                    .into_iter()
+                                    .enumerate()
+                                    .map(|(idx, cp)| {
+                                        let label = cp.name.clone();
+                                        let preset = BeautifySettings {
+                                            enabled: true,
+                                            gradient: GradientPreset::from_slug(&cp.gradient),
+                                            aspect: AspectPreset::from_slug(&cp.aspect),
+                                            padding: cp.padding,
+                                            corner_radius: cp.corner_radius,
+                                            shadow_enabled: cp.shadow_enabled,
+                                            shadow_intensity: (cp.shadow_intensity_pct as f32
+                                                / 100.0)
+                                                .clamp(0.0, 1.0),
+                                            inner_border: cp.inner_border,
+                                            window_frame: cp.window_frame,
+                                        };
+                                        let active = self.settings == preset;
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap_0p5()
+                                            .child(
+                                                chip(
+                                                    SharedString::from(format!(
+                                                        "custom-preset-{idx}"
+                                                    )),
+                                                    SharedString::from(label),
+                                                    active,
+                                                )
+                                                .on_click(cx.listener(move |this, _, window, cx| {
+                                                    this.settings = preset.clone();
+                                                    this.rebuild_preview(Some(window));
+                                                    cx.notify();
+                                                })),
+                                            )
+                                            .child(
+                                                chip(
+                                                    SharedString::from(format!(
+                                                        "custom-preset-del-{idx}"
+                                                    )),
+                                                    "×".into(),
+                                                    false,
+                                                )
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    if idx
+                                                        < this.config.custom_beautify_presets.len()
+                                                    {
+                                                        this.config
+                                                            .custom_beautify_presets
+                                                            .remove(idx);
+                                                        let _ = this.config.save();
+                                                        cx.notify();
+                                                    }
+                                                })),
+                                            )
+                                    }),
+                            ),
                     ),
             )
             // Gradient presets
@@ -2849,7 +3303,10 @@ mod tests {
 
     #[test]
     fn canvas_layout_supports_auto_and_aspect_presets() {
-        let mut s = BeautifySettings::default();
+        let mut s = BeautifySettings {
+            enabled: true,
+            ..Default::default()
+        };
         let auto = compute_canvas_layout(800, 600, &s);
         assert_eq!(auto.canvas_w, 896);
         assert_eq!(auto.canvas_h, 696);
@@ -2892,6 +3349,7 @@ mod tests {
     fn render_beautified_produces_expected_dimensions() {
         let src = RgbaImage::from_pixel(120, 80, Rgba([40, 120, 200, 255]));
         let settings = BeautifySettings {
+            enabled: true,
             padding: 20,
             corner_radius: 10,
             ..Default::default()
@@ -2909,6 +3367,7 @@ mod tests {
         let full_h = 1200u32;
         let preview_scale = 0.5f32;
         let settings = BeautifySettings {
+            enabled: true,
             padding: 24,
             ..Default::default()
         };
@@ -3012,5 +3471,60 @@ mod tests {
         assert_eq!(out.get_pixel(0, 0).0[3], 0);
         // Inside the screenshot area should remain opaque.
         assert_eq!(out.get_pixel(out.width() / 2, out.height() / 2).0, [50, 90, 140, 255]);
+    }
+
+    #[test]
+    fn cached_render_matches_uncached_and_invalidates_on_settings_change() {
+        let mut src = RgbaImage::from_pixel(120, 80, Rgba([40, 120, 200, 255]));
+        for y in 10..30 {
+            for x in 10..40 {
+                src.put_pixel(x, y, Rgba([240, 90, 110, 255]));
+            }
+        }
+        let mut settings = BeautifySettings {
+            gradient: GradientPreset::AutoMatch,
+            padding: 24,
+            corner_radius: 12,
+            ..Default::default()
+        };
+
+        let expected = render_beautified(&src, &settings, &[]);
+        let mut cache: BgCache = None;
+        let cold = render_beautified_cached(&src, &settings, &[], &mut cache);
+        let warm = render_beautified_cached(&src, &settings, &[], &mut cache);
+        assert_eq!(cold.as_raw(), expected.as_raw());
+        assert_eq!(warm.as_raw(), expected.as_raw());
+
+        // Changing layout-affecting settings must rebuild the cached background.
+        settings.padding = 40;
+        settings.gradient = GradientPreset::NocturneViolet;
+        let expected2 = render_beautified(&src, &settings, &[]);
+        let cached2 = render_beautified_cached(&src, &settings, &[], &mut cache);
+        assert_eq!(cached2.dimensions(), expected2.dimensions());
+        assert_eq!(cached2.as_raw(), expected2.as_raw());
+    }
+
+    #[test]
+    fn composite_over_blends_clips_and_copies_opaque_pixels() {
+        let mut dst = RgbaImage::from_pixel(6, 4, Rgba([0, 0, 0, 255]));
+        let mut src = RgbaImage::from_pixel(4, 4, Rgba([10, 20, 30, 255]));
+        src.put_pixel(1, 0, Rgba([255, 255, 255, 128]));
+        src.put_pixel(2, 0, Rgba([200, 100, 50, 0]));
+
+        // Overhangs the right edge (ox = 4 leaves only 2 columns) and bottom (oy = 2 leaves 2 rows).
+        composite_over(&mut dst, &src, 4, 2);
+
+        assert_eq!(dst.get_pixel(4, 2).0, [10, 20, 30, 255]);
+        assert_eq!(dst.get_pixel(5, 2).0, [128, 128, 128, 255]);
+        assert_eq!(dst.get_pixel(0, 0).0, [0, 0, 0, 255]);
+
+        // Fully transparent source pixels leave the destination untouched.
+        let mut dst2 = RgbaImage::from_pixel(4, 1, Rgba([7, 8, 9, 255]));
+        let src2 = RgbaImage::from_pixel(1, 1, Rgba([200, 100, 50, 0]));
+        composite_over(&mut dst2, &src2, 2, 0);
+        assert_eq!(dst2.get_pixel(2, 0).0, [7, 8, 9, 255]);
+
+        // Entirely out-of-bounds origin is a no-op rather than a panic.
+        composite_over(&mut dst2, &src2, 99, 99);
     }
 }

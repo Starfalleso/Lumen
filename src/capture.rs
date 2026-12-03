@@ -32,6 +32,7 @@ use windows::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetDC, GetMonitorInfoW, HDC, HMONITOR, MONITORINFOEXW, ReleaseDC,
     SRCCOPY, SelectObject,
 };
+use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
 };
@@ -869,12 +870,64 @@ pub fn default_capture_filename() -> String {
     )
 }
 
-/// Opens a native Windows "Save As" dialog for saving a PNG screenshot.
+/// Opens a native Windows "Save As" dialog on a dedicated STA thread so modal Win32 dialog
+/// loops never re-enter GPUI's main thread or cause `AppCell::borrow_mut` panics.
+/// Export format for saving still images.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExportImageFormat {
+    Png,
+    Jpg,
+    WebP,
+}
+
+impl ExportImageFormat {
+    pub fn label(self) -> &'static str {
+        match self {
+            ExportImageFormat::Png => "PNG",
+            ExportImageFormat::Jpg => "JPG",
+            ExportImageFormat::WebP => "WebP",
+        }
+    }
+
+    pub fn ext(self) -> &'static str {
+        match self {
+            ExportImageFormat::Png => "png",
+            ExportImageFormat::Jpg => "jpg",
+            ExportImageFormat::WebP => "webp",
+        }
+    }
+}
+
+/// Opens a native Windows "Save As" dialog on a dedicated STA thread so modal Win32 dialog
+/// loops never re-enter GPUI's main thread or cause `AppCell::borrow_mut` panics.
+pub fn prompt_save_png_path_sta(default_dir: PathBuf) -> Option<PathBuf> {
+    prompt_save_image_path_sta(default_dir, ExportImageFormat::Png)
+}
+
+/// Opens a native Windows "Save As" dialog for saving a PNG/JPG/WebP screenshot on an STA worker thread.
+pub fn prompt_save_image_path_sta(
+    default_dir: PathBuf,
+    format: ExportImageFormat,
+) -> Option<PathBuf> {
+    std::thread::Builder::new()
+        .name("lumen-save-dialog".to_owned())
+        .spawn(move || prompt_save_image_path(&default_dir, None, format))
+        .ok()
+        .and_then(|jh| jh.join().ok().flatten())
+}
+
+/// Opens a native Windows "Save As" dialog for saving a screenshot.
 /// Returns `None` if the user cancels.
-pub fn prompt_save_png_path(default_dir: &Path, owner_hwnd: Option<isize>) -> Option<PathBuf> {
+pub fn prompt_save_image_path(
+    default_dir: &Path,
+    owner_hwnd: Option<isize>,
+    format: ExportImageFormat,
+) -> Option<PathBuf> {
     let _ = fs::create_dir_all(default_dir);
 
-    let default_name = default_capture_filename();
+    let com_ok = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
+
+    let default_name = default_capture_filename().replace(".png", &format!(".{}", format.ext()));
     let mut file_buf = vec![0u16; 1024];
     let name_utf16: Vec<u16> = default_name.encode_utf16().collect();
     let copy_len = name_utf16.len().min(file_buf.len() - 1);
@@ -887,9 +940,16 @@ pub fn prompt_save_png_path(default_dir: &Path, owner_hwnd: Option<isize>) -> Op
         .collect();
     initial_dir.push(0);
 
-    let filter: Vec<u16> = "PNG Image (*.png)\0*.png\0All Files (*.*)\0*.*\0\0"
-        .encode_utf16()
-        .collect();
+    let filter: Vec<u16> =
+        "PNG Image (*.png)\0*.png\0JPEG Image (*.jpg)\0*.jpg\0WebP Image (*.webp)\0*.webp\0All Files (*.*)\0*.*\0\0"
+            .encode_utf16()
+            .collect();
+    let filter_index = match format {
+        ExportImageFormat::Png => 1,
+        ExportImageFormat::Jpg => 2,
+        ExportImageFormat::WebP => 3,
+    };
+    let def_ext: Vec<u16> = format.ext().encode_utf16().chain(std::iter::once(0)).collect();
 
     let mut ofn = OPENFILENAMEW {
         lStructSize: size_of::<OPENFILENAMEW>() as u32,
@@ -898,17 +958,17 @@ pub fn prompt_save_png_path(default_dir: &Path, owner_hwnd: Option<isize>) -> Op
             .map(|h| HWND(h as *mut _))
             .unwrap_or_default(),
         lpstrFilter: windows::core::PCWSTR(filter.as_ptr()),
-        nFilterIndex: 1,
+        nFilterIndex: filter_index,
         lpstrFile: windows::core::PWSTR(file_buf.as_mut_ptr()),
         nMaxFile: file_buf.len() as u32,
         lpstrInitialDir: windows::core::PCWSTR(initial_dir.as_ptr()),
         lpstrTitle: w!("Save Screenshot As"),
-        lpstrDefExt: w!("png"),
+        lpstrDefExt: windows::core::PCWSTR(def_ext.as_ptr()),
         Flags: OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
         ..Default::default()
     };
 
-    if unsafe { GetSaveFileNameW(&mut ofn) }.as_bool() {
+    let result = if unsafe { GetSaveFileNameW(&mut ofn) }.as_bool() {
         let end = file_buf.iter().position(|&c| c == 0).unwrap_or(file_buf.len());
         let chosen = String::from_utf16_lossy(&file_buf[..end]);
         if chosen.is_empty() {
@@ -918,10 +978,15 @@ pub fn prompt_save_png_path(default_dir: &Path, owner_hwnd: Option<isize>) -> Op
         }
     } else {
         None
+    };
+
+    if com_ok {
+        unsafe { CoUninitialize() };
     }
+    result
 }
 
-/// Saves `img` as PNG to the exact `path`, creating parent directories if needed.
+/// Saves `img` as PNG, JPG, or WebP (inferred from `path` extension) to `path`.
 pub fn save_image_to_path(img: &RgbaImage, path: &Path) -> Result<PathBuf> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -929,8 +994,26 @@ pub fn save_image_to_path(img: &RgbaImage, path: &Path) -> Result<PathBuf> {
                 .with_context(|| format!("creating screenshot folder {}", parent.display()))?;
         }
     }
-    img.save_with_format(path, ImageFormat::Png)
-        .with_context(|| format!("saving PNG to {}", path.display()))?;
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_else(|| "png".to_owned());
+    match ext.as_str() {
+        "jpg" | "jpeg" => {
+            let rgb = image::DynamicImage::ImageRgba8(img.clone()).to_rgb8();
+            rgb.save_with_format(path, ImageFormat::Jpeg)
+                .with_context(|| format!("saving JPG to {}", path.display()))?;
+        }
+        "webp" => {
+            img.save_with_format(path, ImageFormat::WebP)
+                .with_context(|| format!("saving WebP to {}", path.display()))?;
+        }
+        _ => {
+            img.save_with_format(path, ImageFormat::Png)
+                .with_context(|| format!("saving PNG to {}", path.display()))?;
+        }
+    }
     Ok(path.to_path_buf())
 }
 
@@ -995,13 +1078,11 @@ pub fn send_scroll_wheel_at(screen_x: i32, screen_y: i32, wheel_delta: i32) {
 pub fn rgba_to_render_image(img: &RgbaImage) -> Arc<RenderImage> {
     let w = img.width();
     let h = img.height();
-    let mut bgra = Vec::with_capacity((w as usize) * (h as usize) * 4);
-    for px in img.pixels() {
+    let raw = img.as_raw();
+    let mut bgra = Vec::with_capacity(raw.len());
+    for px in raw.chunks_exact(4) {
         // GPUI RenderImage expects premultiplied/BGRA channel order (B, G, R, A).
-        bgra.push(px.0[2]);
-        bgra.push(px.0[1]);
-        bgra.push(px.0[0]);
-        bgra.push(px.0[3]);
+        bgra.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
     }
     let buffer = ImageBuffer::<Rgba<u8>, Vec<u8>>::from_raw(w, h, bgra)
         .expect("BGRA buffer dimensions mismatch");

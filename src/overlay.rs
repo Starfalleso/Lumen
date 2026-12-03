@@ -3,19 +3,17 @@ use std::sync::{Arc, Mutex, OnceLock};
 use anyhow::Result;
 use gpui::{
     AnyWindowHandle, App, AppContext, BorderStyle, Bounds, Context, CursorStyle, FocusHandle,
-    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, Pixels,
-    Point, Render, RenderImage, SharedString, Window, WindowBounds, WindowDecorations,
-    WindowKind, WindowOptions, canvas, div, fill, img, outline, prelude::*, px, size,
+    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point,
+    Render, SharedString, Window, WindowBackgroundAppearance, WindowBounds, WindowDecorations,
+    WindowKind, WindowOptions, canvas, div, fill, outline, prelude::*, px, size,
 };
-use image::{Frame, ImageBuffer};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use smallvec::SmallVec;
 use windows::Win32::Foundation::HWND;
 
 use crate::capture::{
     self, FrozenDesktop, MonitorCapture, PhysicalRect, copy_image_to_clipboard,
     copy_text_to_clipboard, format_hex_rgb, logical_to_physical, physical_to_logical,
-    prompt_save_png_path, save_image_to_path,
+    prompt_save_png_path_sta, save_image_to_path,
 };
 use crate::beautify::{StudioTool, StudioWindow};
 use crate::config::Config;
@@ -34,6 +32,116 @@ pub enum CaptureMode {
     RecordMp4,
     RecordGif,
     Ocr,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SelectionHandle {
+    Move,
+    NorthWest,
+    North,
+    NorthEast,
+    East,
+    SouthEast,
+    South,
+    SouthWest,
+    West,
+}
+
+fn hit_test_selection_handle(
+    lx: i32,
+    ly: i32,
+    rect: PhysicalRect,
+    scale: f32,
+) -> Option<SelectionHandle> {
+    let r = (10.0 * scale).round().max(8.0) as i32;
+    let l = rect.x;
+    let t = rect.y;
+    let right = rect.x + rect.width;
+    let bottom = rect.y + rect.height;
+    let mx = rect.x + rect.width / 2;
+    let my = rect.y + rect.height / 2;
+
+    let near = |px: i32, py: i32| (lx - px).abs() <= r && (ly - py).abs() <= r;
+    if near(l, t) {
+        return Some(SelectionHandle::NorthWest);
+    }
+    if near(right, t) {
+        return Some(SelectionHandle::NorthEast);
+    }
+    if near(l, bottom) {
+        return Some(SelectionHandle::SouthWest);
+    }
+    if near(right, bottom) {
+        return Some(SelectionHandle::SouthEast);
+    }
+    if near(mx, t) {
+        return Some(SelectionHandle::North);
+    }
+    if near(mx, bottom) {
+        return Some(SelectionHandle::South);
+    }
+    if near(l, my) {
+        return Some(SelectionHandle::West);
+    }
+    if near(right, my) {
+        return Some(SelectionHandle::East);
+    }
+    if lx >= l && lx <= right && ly >= t && ly <= bottom {
+        return Some(SelectionHandle::Move);
+    }
+    None
+}
+
+fn adjust_selection_rect(
+    orig: PhysicalRect,
+    handle: SelectionHandle,
+    dx: i32,
+    dy: i32,
+    max_w: i32,
+    max_h: i32,
+) -> PhysicalRect {
+    const MIN_SIDE: i32 = 8;
+    let mut l = orig.x;
+    let mut t = orig.y;
+    let mut r = orig.x + orig.width;
+    let mut b = orig.y + orig.height;
+
+    match handle {
+        SelectionHandle::Move => {
+            let nx = (orig.x + dx).clamp(0, (max_w - orig.width).max(0));
+            let ny = (orig.y + dy).clamp(0, (max_h - orig.height).max(0));
+            return PhysicalRect::new(nx, ny, orig.width, orig.height);
+        }
+        SelectionHandle::NorthWest => {
+            l = (l + dx).clamp(0, r - MIN_SIDE);
+            t = (t + dy).clamp(0, b - MIN_SIDE);
+        }
+        SelectionHandle::North => {
+            t = (t + dy).clamp(0, b - MIN_SIDE);
+        }
+        SelectionHandle::NorthEast => {
+            r = (r + dx).clamp(l + MIN_SIDE, max_w);
+            t = (t + dy).clamp(0, b - MIN_SIDE);
+        }
+        SelectionHandle::East => {
+            r = (r + dx).clamp(l + MIN_SIDE, max_w);
+        }
+        SelectionHandle::SouthEast => {
+            r = (r + dx).clamp(l + MIN_SIDE, max_w);
+            b = (b + dy).clamp(t + MIN_SIDE, max_h);
+        }
+        SelectionHandle::South => {
+            b = (b + dy).clamp(t + MIN_SIDE, max_h);
+        }
+        SelectionHandle::SouthWest => {
+            l = (l + dx).clamp(0, r - MIN_SIDE);
+            b = (b + dy).clamp(t + MIN_SIDE, max_h);
+        }
+        SelectionHandle::West => {
+            l = (l + dx).clamp(0, r - MIN_SIDE);
+        }
+    }
+    PhysicalRect::new(l, t, (r - l).max(MIN_SIDE), (b - t).max(MIN_SIDE))
 }
 
 #[derive(Debug, Clone)]
@@ -57,7 +165,8 @@ enum SelectionState {
 
 #[derive(Default)]
 struct OverlayShared {
-    windows: Vec<(AnyWindowHandle, Arc<RenderImage>)>,
+    windows: Vec<AnyWindowHandle>,
+    backdrops: Vec<isize>,
     closed: bool,
 }
 
@@ -84,30 +193,55 @@ fn uninstall_guard(window: &Window) {
     }
 }
 
+/// Captures the monitor under the cursor immediately, copies to clipboard, and opens CornerStack.
+pub fn capture_full_screen_now(cfg: Config, cx: &mut App) -> Result<()> {
+    let desktop = capture::freeze_all_monitors()?;
+    let (cx_pos, cy_pos) = capture::cursor_screen_pos().unwrap_or((0, 0));
+    let mon = desktop
+        .monitors
+        .iter()
+        .find(|m| m.bounds.contains_point(cx_pos, cy_pos))
+        .or_else(|| desktop.monitors.first())
+        .ok_or_else(|| anyhow::anyhow!("no monitors available"))?;
+    let img = capture::capture_screen_rect_rgba(mon.bounds)?;
+    if cfg.auto_copy {
+        copy_image_to_clipboard(&img)?;
+    }
+    CornerStack::push(img, None, cfg, cx)?;
+    Ok(())
+}
+
 /// Manages an active multi-monitor capture overlay session.
 pub struct OverlaySession;
 
 impl OverlaySession {
     /// Closes any currently active overlay session across all monitors.
     pub fn close_active(cx: &mut App) {
+        win_window::unclip_cursor();
+        win_window::release_mouse_capture();
         win_hooks::set_overlay_active(false);
         let Some(shared) = active_session().lock().expect("active session lock").take() else {
             return;
         };
-        let handles = {
+        let (handles, backdrops) = {
             let mut lock = shared.lock().expect("shared lock");
             if lock.closed {
                 return;
             }
             lock.closed = true;
-            std::mem::take(&mut lock.windows)
+            (
+                std::mem::take(&mut lock.windows),
+                std::mem::take(&mut lock.backdrops),
+            )
         };
-        for (handle, img) in handles {
+        for handle in handles {
             let _ = handle.update(cx, |_, window, _| {
-                let _ = window.drop_image(img);
                 uninstall_guard(window);
                 window.remove_window();
             });
+        }
+        for b_hwnd in backdrops {
+            win_window::destroy_backdrop_window(b_hwnd);
         }
         crate::system::trim_working_set();
     }
@@ -149,7 +283,7 @@ impl OverlaySession {
                 .map(|d| d.id());
 
             let logical_w = physical_to_logical(monitor.bounds.width, monitor.scale_factor);
-            let logical_h = physical_to_logical(monitor.bounds.height, monitor.scale_factor);
+            let logical_h = physical_to_logical(monitor.bounds.height + 1, monitor.scale_factor);
             let logical_x = physical_to_logical(monitor.bounds.x, monitor.scale_factor);
             let logical_y = physical_to_logical(monitor.bounds.y, monitor.scale_factor);
             let activate =
@@ -168,6 +302,7 @@ impl OverlaySession {
                 is_resizable: false,
                 is_minimizable: false,
                 display_id,
+                window_background: WindowBackgroundAppearance::Transparent,
                 window_decorations: Some(WindowDecorations::Client),
                 ..Default::default()
             };
@@ -175,8 +310,16 @@ impl OverlaySession {
             let desktop_clone = desktop.clone();
             let shared_clone = shared.clone();
             let config_clone = config.clone();
-            let frozen_image = build_render_image(&desktop.monitors[monitor_index]);
-            let frozen_for_view = frozen_image.clone();
+
+            if let Some(backdrop_hwnd) = win_window::create_backdrop_window(
+                monitor.bounds.x,
+                monitor.bounds.y,
+                monitor.bounds.width,
+                monitor.bounds.height,
+                &monitor.bgra,
+            ) {
+                shared.lock().expect("shared lock").backdrops.push(backdrop_hwnd);
+            }
 
             let handle = match cx.open_window(opts, move |window, cx| {
                 if let Ok(raw) = HasWindowHandle::window_handle(window) {
@@ -184,7 +327,12 @@ impl OverlaySession {
                         let hwnd = HWND(win32.hwnd.get() as *mut _);
                         let mb = desktop_clone.monitors[monitor_index].bounds;
                         let _ = win_window::style_overlay_window(
-                            hwnd, mb.x, mb.y, mb.width, mb.height, activate,
+                            hwnd,
+                            mb.x,
+                            mb.y,
+                            mb.width,
+                            mb.height + 1,
+                            activate,
                         );
                     }
                 }
@@ -193,7 +341,6 @@ impl OverlaySession {
                     OverlayView::new(
                         desktop_clone,
                         monitor_index,
-                        frozen_for_view,
                         mode,
                         config_clone,
                         palette,
@@ -219,7 +366,7 @@ impl OverlaySession {
                 .lock()
                 .expect("shared lock")
                 .windows
-                .push((handle.into(), frozen_image));
+                .push(handle.into());
         }
 
         win_hooks::set_overlay_active(true);
@@ -236,23 +383,9 @@ fn to_monitor_local(rect: PhysicalRect, monitor_bounds: PhysicalRect) -> Physica
     )
 }
 
-fn build_render_image(monitor: &MonitorCapture) -> Arc<RenderImage> {
-    let buffer = ImageBuffer::<image::Rgba<u8>, Vec<u8>>::from_raw(
-        monitor.width,
-        monitor.height,
-        monitor.bgra.clone(),
-    )
-    .expect("monitor BGRA buffer dimensions mismatch");
-    let frame = Frame::new(buffer);
-    let mut frames = SmallVec::new();
-    frames.push(frame);
-    Arc::new(RenderImage::new(frames))
-}
-
 struct OverlayView {
     desktop: Arc<FrozenDesktop>,
     monitor_index: usize,
-    frozen_image: Arc<RenderImage>,
     mode: CaptureMode,
     config: Config,
     palette: ThemePalette,
@@ -260,6 +393,7 @@ struct OverlayView {
     focus_handle: FocusHandle,
     state: SelectionState,
     drag_origin: Option<(i32, i32)>,
+    adjust_drag: Option<(SelectionHandle, i32, i32, PhysicalRect)>,
     toast: Option<String>,
 }
 
@@ -268,7 +402,6 @@ impl OverlayView {
     fn new(
         desktop: Arc<FrozenDesktop>,
         monitor_index: usize,
-        frozen_image: Arc<RenderImage>,
         mode: CaptureMode,
         config: Config,
         palette: ThemePalette,
@@ -281,7 +414,6 @@ impl OverlayView {
         Self {
             desktop,
             monitor_index,
-            frozen_image,
             mode,
             config,
             palette,
@@ -293,6 +425,7 @@ impl OverlayView {
                 hovered_window,
             },
             drag_origin: None,
+            adjust_drag: None,
             toast: None,
         }
     }
@@ -311,33 +444,40 @@ impl OverlayView {
     }
 
     fn close_session(&self, current_window: &mut Window, cx: &mut Context<Self>) {
+        win_window::unclip_cursor();
+        win_window::release_mouse_capture();
         win_hooks::set_overlay_active(false);
         clear_active_session(&self.shared);
 
-        let _ = current_window.drop_image(self.frozen_image.clone());
         uninstall_guard(current_window);
         current_window.remove_window();
 
         let current_id = Window::window_handle(current_window).window_id();
-        let handles = {
+        let (handles, backdrops) = {
             let mut lock = self.shared.lock().expect("shared lock");
             if lock.closed {
                 return;
             }
             lock.closed = true;
-            std::mem::take(&mut lock.windows)
+            (
+                std::mem::take(&mut lock.windows),
+                std::mem::take(&mut lock.backdrops),
+            )
         };
 
-        let others: Vec<(AnyWindowHandle, Arc<RenderImage>)> = handles
+        for b_hwnd in backdrops {
+            win_window::destroy_backdrop_window(b_hwnd);
+        }
+
+        let others: Vec<AnyWindowHandle> = handles
             .into_iter()
-            .filter(|(h, _)| h.window_id() != current_id)
+            .filter(|h| h.window_id() != current_id)
             .collect();
 
         if !others.is_empty() {
             App::defer(cx, move |cx| {
-                for (handle, img) in others {
+                for handle in others {
                     let _ = handle.update(cx, |_, window, _| {
-                        let _ = window.drop_image(img);
                         uninstall_guard(window);
                         window.remove_window();
                     });
@@ -413,14 +553,24 @@ impl OverlayView {
                 let cfg = self.config.clone();
                 self.close_session(window, cx);
                 App::defer(cx, move |cx| {
-                    if let Some(chosen) = prompt_save_png_path(&cfg.save_dir, None) {
-                        if cfg.auto_copy {
-                            let _ = copy_image_to_clipboard(&img);
+                    cx.spawn(async move |cx| {
+                        let save_dir = cfg.save_dir.clone();
+                        let chosen = cx
+                            .background_executor()
+                            .spawn(async move { prompt_save_png_path_sta(save_dir) })
+                            .await;
+                        if let Some(chosen) = chosen {
+                            if cfg.auto_copy {
+                                let _ = copy_image_to_clipboard(&img);
+                            }
+                            if let Ok(saved_path) = save_image_to_path(&img, &chosen) {
+                                let _ = cx.update(|cx| {
+                                    let _ = CornerStack::push(img, Some(saved_path), cfg, cx);
+                                });
+                            }
                         }
-                        if let Ok(saved_path) = save_image_to_path(&img, &chosen) {
-                            let _ = CornerStack::push(img, Some(saved_path), cfg, cx);
-                        }
-                    }
+                    })
+                    .detach();
                 });
             }
             Err(err) => {
@@ -615,6 +765,24 @@ impl OverlayView {
     ) {
         let (lx, ly) = self.to_local_px(event.position);
 
+        if let Some((handle, sx, sy, orig)) = self.adjust_drag {
+            let mon = self.monitor();
+            let next = adjust_selection_rect(
+                orig,
+                handle,
+                lx - sx,
+                ly - sy,
+                mon.width as i32,
+                mon.height as i32,
+            );
+            self.state = SelectionState::Selected {
+                rect: next,
+                is_window_capture: false,
+            };
+            cx.notify();
+            return;
+        }
+
         if let Some((start_x, start_y)) = self.drag_origin {
             let dx = (lx - start_x).abs();
             let dy = (ly - start_y).abs();
@@ -679,10 +847,31 @@ impl OverlayView {
         if event.button != MouseButton::Left {
             return;
         }
+        let mb = self.monitor().bounds;
+        win_window::clip_cursor_rect(mb.x, mb.y, mb.width, mb.height);
+        if let Ok(raw) = HasWindowHandle::window_handle(window) {
+            if let RawWindowHandle::Win32(win32) = raw.as_raw() {
+                win_window::capture_mouse(HWND(win32.hwnd.get() as *mut _));
+            }
+        }
 
-        if matches!(self.state, SelectionState::Selected { .. }) {
-            // Clicking outside quick bar starts a fresh drag/hover unless in WindowOnly mode.
+        if let SelectionState::Selected { rect, .. } = self.state {
             let (lx, ly) = self.to_local_px(event.position);
+            let mon = self.monitor();
+            let is_full_monitor = rect.x == 0
+                && rect.y == 0
+                && rect.width == mon.width as i32
+                && rect.height == mon.height as i32;
+            if self.mode != CaptureMode::Window && !is_full_monitor {
+                if let Some(handle) =
+                    hit_test_selection_handle(lx, ly, rect, mon.scale_factor)
+                {
+                    self.adjust_drag = Some((handle, lx, ly, rect));
+                    cx.notify();
+                    return;
+                }
+            }
+            // Clicking outside quick bar & selection starts a fresh drag/hover unless in WindowOnly mode.
             self.drag_origin = Some((lx, ly));
             if self.mode != CaptureMode::Window {
                 self.state = SelectionState::Dragging {
@@ -707,6 +896,12 @@ impl OverlayView {
         cx: &mut Context<Self>,
     ) {
         if event.button != MouseButton::Left {
+            return;
+        }
+        win_window::unclip_cursor();
+        win_window::release_mouse_capture();
+        if self.adjust_drag.take().is_some() {
+            cx.notify();
             return;
         }
         let Some((start_x, start_y)) = self.drag_origin.take() else {
@@ -736,6 +931,10 @@ impl OverlayView {
                 }
                 if self.mode == CaptureMode::RecordGif {
                     self.start_recording(crate::recorder::RecordFormat::Gif, window, cx);
+                    return;
+                }
+                if self.mode == CaptureMode::Region && self.config.instant_copy_on_release {
+                    self.copy_selection(window, cx);
                     return;
                 }
                 cx.notify();
@@ -816,6 +1015,7 @@ impl OverlayView {
         &self,
         rect: PhysicalRect,
         is_window: bool,
+        show_handles: bool,
     ) -> impl IntoElement {
         let mon = self.monitor();
         let scale = mon.scale_factor;
@@ -915,6 +1115,36 @@ impl OverlayView {
                     .text_color(self.palette.text_primary)
                     .child(SharedString::from(badge_text)),
             )
+            .when(show_handles, |d| {
+                let hs = 8.0f32;
+                let half = hs * 0.5;
+                let mid_x = sel_l + sel_w * 0.5;
+                let mid_y = sel_t + sel_h * 0.5;
+                let pts = [
+                    (sel_l - half, sel_t - half),
+                    (mid_x - half, sel_t - half),
+                    (sel_r - half, sel_t - half),
+                    (sel_r - half, mid_y - half),
+                    (sel_r - half, sel_b - half),
+                    (mid_x - half, sel_b - half),
+                    (sel_l - half, sel_b - half),
+                    (sel_l - half, mid_y - half),
+                ];
+                pts.into_iter().fold(d, |acc, (hx, hy)| {
+                    acc.child(
+                        div()
+                            .absolute()
+                            .left(px(hx))
+                            .top(px(hy))
+                            .w(px(hs))
+                            .h(px(hs))
+                            .rounded(px(2.0))
+                            .bg(gpui::white())
+                            .border_1()
+                            .border_color(border_color),
+                    )
+                })
+            })
     }
 
     fn render_pixel_loupe(&self, cursor_x: i32, cursor_y: i32) -> impl IntoElement {
@@ -1292,12 +1522,6 @@ impl OverlayView {
                             })),
                     )
                     .child(
-                        mode_btn("mode-window", "Window", self.mode == CaptureMode::Window, false)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.switch_mode(CaptureMode::Window, window, cx);
-                            })),
-                    )
-                    .child(
                         mode_btn("mode-full", "Full", is_full_selected, false).on_click(
                             cx.listener(|this, _, window, cx| {
                                 this.select_full_monitor(window, cx);
@@ -1393,19 +1617,13 @@ impl Render for OverlayView {
             .track_focus(&self.focus_handle)
             .relative()
             .size_full()
+            .bg(gpui::rgba(0x00000001))
             .cursor(CursorStyle::Crosshair)
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_down(MouseButton::Right, cx.listener(Self::on_mouse_down))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
-            .on_key_down(cx.listener(Self::on_key_down))
-            // Frozen monitor background
-            .child(
-                img(self.frozen_image.clone())
-                    .w_full()
-                    .h_full()
-                    .object_fit(ObjectFit::Fill),
-            );
+            .on_key_down(cx.listener(Self::on_key_down));
 
         match &self.state {
             SelectionState::Hovering {
@@ -1414,7 +1632,7 @@ impl Render for OverlayView {
                 hovered_window,
             } => {
                 if let Some(win_rect) = hovered_window {
-                    root = root.child(self.render_scrim_and_selection(*win_rect, true));
+                    root = root.child(self.render_scrim_and_selection(*win_rect, true, false));
                 } else {
                     root = root.child(div().absolute().inset_0().bg(self.palette.scrim));
                 }
@@ -1428,7 +1646,7 @@ impl Render for OverlayView {
             } => {
                 let rect = PhysicalRect::from_points(*start_x, *start_y, *current_x, *current_y);
                 if !rect.is_empty() {
-                    root = root.child(self.render_scrim_and_selection(rect, false));
+                    root = root.child(self.render_scrim_and_selection(rect, false, false));
                 } else {
                     root = root.child(div().absolute().inset_0().bg(self.palette.scrim));
                 }
@@ -1441,7 +1659,7 @@ impl Render for OverlayView {
                 let rect_copy = *rect;
                 let is_win = *is_window_capture;
                 root = root
-                    .child(self.render_scrim_and_selection(rect_copy, is_win))
+                    .child(self.render_scrim_and_selection(rect_copy, is_win, !is_win))
                     .child(self.render_quick_bar(rect_copy, cx));
             }
         }
