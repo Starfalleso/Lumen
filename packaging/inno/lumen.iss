@@ -2,7 +2,7 @@
 ; Build via: iscc packaging\inno\lumen.iss
 
 #define MyAppName "Lumen"
-#define MyAppVersion "0.2.0"
+#define MyAppVersion "0.3.0"
 #define MyAppPublisher "Lumen"
 #define MyAppExeName "lumen.exe"
 

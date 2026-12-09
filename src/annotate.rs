@@ -1,6 +1,6 @@
 use std::cmp::{max, min};
 
-use image::{Rgba, RgbaImage};
+use image::{Rgba, RgbaImage, imageops::FilterType};
 use windows::Win32::Foundation::{COLORREF, RECT};
 use windows::Win32::Graphics::Gdi::{
     ANTIALIASED_QUALITY, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CLIP_DEFAULT_PRECIS,
@@ -47,6 +47,16 @@ pub enum Annotation {
         h: f32,
         color: [u8; 4],
         thickness: f32,
+        filled: bool,
+    },
+    Ellipse {
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        color: [u8; 4],
+        thickness: f32,
+        filled: bool,
     },
     Text {
         x: f32,
@@ -55,6 +65,23 @@ pub enum Annotation {
         color: [u8; 4],
         scale: u32,
         max_width: Option<f32>,
+    },
+    Callout {
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        text: String,
+        color: [u8; 4],
+        scale: u32,
+    },
+    ImageStamp {
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        image: RgbaImage,
+        crisp: bool,
     },
     StepBadge {
         x: f32,
@@ -69,6 +96,12 @@ pub enum Annotation {
         w: f32,
         h: f32,
     },
+    Magnify {
+        cx: f32,
+        cy: f32,
+        radius: f32,
+        zoom: f32,
+    },
     Blur {
         x: f32,
         y: f32,
@@ -76,6 +109,20 @@ pub enum Annotation {
         h: f32,
         block_size: u32,
         label: Option<String>,
+    },
+    Pixelate {
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        block_size: u32,
+    },
+    SmartErase {
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        fill_color: [u8; 4],
     },
 }
 
@@ -87,13 +134,25 @@ impl Annotation {
             Annotation::Pen { .. } => "Pen Stroke".to_owned(),
             Annotation::Highlight { .. } => "Highlight".to_owned(),
             Annotation::Rect { .. } => "Rectangle".to_owned(),
+            Annotation::Ellipse { .. } => "Ellipse".to_owned(),
             Annotation::Text { text, .. } => format!("Text: \"{}\"", text),
+            Annotation::Callout { text, .. } => format!("Callout: \"{}\"", text),
+            Annotation::ImageStamp { crisp, .. } => {
+                if *crisp {
+                    "QR Code".to_owned()
+                } else {
+                    "Image Stamp".to_owned()
+                }
+            }
             Annotation::StepBadge { number, .. } => format!("Step #{number}"),
             Annotation::Spotlight { .. } => "Spotlight".to_owned(),
+            Annotation::Magnify { .. } => "Magnify 2×".to_owned(),
             Annotation::Blur { label, .. } => match label {
                 Some(l) => format!("Blur ({l})"),
-                None => "Blur / Pixelate".to_owned(),
+                None => "Blur".to_owned(),
             },
+            Annotation::Pixelate { .. } => "Pixelate".to_owned(),
+            Annotation::SmartErase { .. } => "Smart Erase".to_owned(),
         }
     }
 
@@ -121,7 +180,7 @@ impl Annotation {
             | Annotation::Highlight {
                 points, thickness, ..
             } => dist_to_polyline(px, py, points) <= (thickness * 0.5).max(tolerance),
-            Annotation::Rect { x, y, w, h, .. } => {
+            Annotation::Rect { x, y, w, h, .. } | Annotation::Ellipse { x, y, w, h, .. } => {
                 px >= x - tolerance
                     && px <= x + w + tolerance
                     && py >= y - tolerance
@@ -143,8 +202,16 @@ impl Annotation {
                 let dy = py - y;
                 (dx * dx + dy * dy).sqrt() <= radius.max(10.0) + tolerance
             }
-            Annotation::Spotlight { x, y, w, h } | Annotation::Blur { x, y, w, h, .. } => {
+            Annotation::Spotlight { x, y, w, h }
+            | Annotation::Blur { x, y, w, h, .. }
+            | Annotation::Pixelate { x, y, w, h, .. }
+            | Annotation::SmartErase { x, y, w, h, .. }
+            | Annotation::Callout { x, y, w, h, .. }
+            | Annotation::ImageStamp { x, y, w, h, .. } => {
                 px >= x - 4.0 && px <= x + w + 4.0 && py >= y - 4.0 && py <= y + h + 4.0
+            }
+            Annotation::Magnify { cx, cy, radius, .. } => {
+                ((px - cx).powi(2) + (py - cy).powi(2)).sqrt() <= radius + tolerance
             }
         }
     }
@@ -165,12 +232,21 @@ impl Annotation {
                 }
             }
             Annotation::Rect { x, y, .. }
+            | Annotation::Ellipse { x, y, .. }
             | Annotation::Text { x, y, .. }
+            | Annotation::Callout { x, y, .. }
+            | Annotation::ImageStamp { x, y, .. }
             | Annotation::StepBadge { x, y, .. }
             | Annotation::Spotlight { x, y, .. }
-            | Annotation::Blur { x, y, .. } => {
+            | Annotation::Blur { x, y, .. }
+            | Annotation::Pixelate { x, y, .. }
+            | Annotation::SmartErase { x, y, .. } => {
                 *x += dx;
                 *y += dy;
+            }
+            Annotation::Magnify { cx, cy, .. } => {
+                *cx += dx;
+                *cy += dy;
             }
         }
     }
@@ -228,8 +304,19 @@ impl Annotation {
                 )
             }
             Annotation::Rect { x, y, w, h, .. }
+            | Annotation::Ellipse { x, y, w, h, .. }
+            | Annotation::Callout { x, y, w, h, .. }
+            | Annotation::ImageStamp { x, y, w, h, .. }
             | Annotation::Spotlight { x, y, w, h }
-            | Annotation::Blur { x, y, w, h, .. } => (*x, *y, (*w).max(4.0), (*h).max(4.0)),
+            | Annotation::Blur { x, y, w, h, .. }
+            | Annotation::Pixelate { x, y, w, h, .. }
+            | Annotation::SmartErase { x, y, w, h, .. } => {
+                (*x, *y, (*w).max(4.0), (*h).max(4.0))
+            }
+            Annotation::Magnify { cx, cy, radius, .. } => {
+                let r = radius.max(12.0);
+                (cx - r, cy - r, r * 2.0, r * 2.0)
+            }
             Annotation::Text {
                 x,
                 y,
@@ -255,12 +342,22 @@ impl Annotation {
             | Annotation::Pen { color, .. }
             | Annotation::Highlight { color, .. }
             | Annotation::Rect { color, .. }
+            | Annotation::Ellipse { color, .. }
             | Annotation::Text { color, .. }
+            | Annotation::Callout { color, .. }
             | Annotation::StepBadge { color, .. } => {
                 *color = new_color;
                 true
             }
-            Annotation::Spotlight { .. } | Annotation::Blur { .. } => false,
+            Annotation::SmartErase { fill_color, .. } => {
+                *fill_color = new_color;
+                true
+            }
+            Annotation::Spotlight { .. }
+            | Annotation::Blur { .. }
+            | Annotation::Pixelate { .. }
+            | Annotation::Magnify { .. }
+            | Annotation::ImageStamp { .. } => false,
         }
     }
 
@@ -270,6 +367,7 @@ impl Annotation {
             Annotation::Arrow { thickness, .. }
             | Annotation::Line { thickness, .. }
             | Annotation::Rect { thickness, .. }
+            | Annotation::Ellipse { thickness, .. }
             | Annotation::Pen { thickness, .. }
             | Annotation::Highlight { thickness, .. } => {
                 *thickness = t;
@@ -294,6 +392,85 @@ impl Annotation {
             }
             _ => false,
         }
+    }
+
+    pub fn set_filled(&mut self, next_filled: bool) -> bool {
+        match self {
+            Annotation::Rect { filled, .. } | Annotation::Ellipse { filled, .. } => {
+                *filled = next_filled;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub fn is_box_resizable(&self) -> bool {
+        matches!(
+            self,
+            Annotation::Rect { .. }
+                | Annotation::Ellipse { .. }
+                | Annotation::Callout { .. }
+                | Annotation::ImageStamp { .. }
+                | Annotation::Spotlight { .. }
+                | Annotation::Blur { .. }
+                | Annotation::Pixelate { .. }
+                | Annotation::SmartErase { .. }
+                | Annotation::Magnify { .. }
+        )
+    }
+
+    pub fn set_rect_bounds(&mut self, nx: f32, ny: f32, nw: f32, nh: f32) -> bool {
+        match self {
+            Annotation::Rect { x, y, w, h, .. }
+            | Annotation::Ellipse { x, y, w, h, .. }
+            | Annotation::Callout { x, y, w, h, .. }
+            | Annotation::ImageStamp { x, y, w, h, .. }
+            | Annotation::Spotlight { x, y, w, h }
+            | Annotation::Blur { x, y, w, h, .. }
+            | Annotation::Pixelate { x, y, w, h, .. }
+            | Annotation::SmartErase { x, y, w, h, .. } => {
+                *x = nx;
+                *y = ny;
+                *w = nw.max(8.0);
+                *h = nh.max(8.0);
+                true
+            }
+            Annotation::Magnify { cx, cy, radius, .. } => {
+                *cx = nx + nw * 0.5;
+                *cy = ny + nh * 0.5;
+                *radius = (nw.max(nh) * 0.5).max(16.0);
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
+/// Constrains a drag endpoint relative to `(start_x, start_y)`.
+/// When `snap_45_deg` is true (arrows/lines), snaps to the nearest 45° angle.
+/// Otherwise snaps to a 1:1 square/circle preserving the drag quadrant.
+pub fn constrain_drag_point(
+    start_x: f32,
+    start_y: f32,
+    curr_x: f32,
+    curr_y: f32,
+    snap_45_deg: bool,
+) -> (f32, f32) {
+    let dx = curr_x - start_x;
+    let dy = curr_y - start_y;
+    if snap_45_deg {
+        let dist = dx.hypot(dy);
+        if dist < 1e-3 {
+            return (curr_x, curr_y);
+        }
+        let step = std::f32::consts::FRAC_PI_4;
+        let angle = (dy.atan2(dx) / step).round() * step;
+        (start_x + dist * angle.cos(), start_y + dist * angle.sin())
+    } else {
+        let side = dx.abs().max(dy.abs());
+        let sx = if dx < 0.0 { -side } else { side };
+        let sy = if dy < 0.0 { -side } else { side };
+        (start_x + sx, start_y + sy)
     }
 }
 
@@ -391,18 +568,38 @@ pub fn apply_annotations(base: &RgbaImage, annotations: &[Annotation]) -> RgbaIm
         return out;
     }
 
-    // Pass 1: pixelate/blur blocks so subsequent highlights stay crisp above redactions.
+    // Pass 1: blur/pixelate/smart-erase redactions so subsequent highlights stay crisp above them.
     for ann in annotations {
-        if let Annotation::Blur {
-            x,
-            y,
-            w,
-            h,
-            block_size,
-            ..
-        } = ann
-        {
-            pixelate_rect(&mut out, *x, *y, *w, *h, (*block_size).max(4));
+        match ann {
+            Annotation::Blur {
+                x,
+                y,
+                w,
+                h,
+                block_size,
+                ..
+            } => {
+                blur_rect(&mut out, *x, *y, *w, *h, (*block_size).max(4));
+            }
+            Annotation::Pixelate {
+                x,
+                y,
+                w,
+                h,
+                block_size,
+            } => {
+                pixelate_rect(&mut out, *x, *y, *w, *h, (*block_size).max(6));
+            }
+            Annotation::SmartErase {
+                x,
+                y,
+                w,
+                h,
+                fill_color,
+            } => {
+                fill_smart_erase(&mut out, *x, *y, *w, *h, *fill_color);
+            }
+            _ => {}
         }
     }
 
@@ -430,7 +627,12 @@ pub fn apply_annotations(base: &RgbaImage, annotations: &[Annotation]) -> RgbaIm
         }
     }
 
-    // Pass 3: crisp vector shapes, arrows, lines, pen strokes, step badges, and text callouts.
+    let has_magnify = annotations
+        .iter()
+        .any(|a| matches!(a, Annotation::Magnify { .. }));
+    let magnify_src = if has_magnify { Some(out.clone()) } else { None };
+
+    // Pass 3: crisp vector shapes, arrows, lines, pen strokes, step badges, magnify, and text.
     for ann in annotations {
         match ann {
             Annotation::Rect {
@@ -440,8 +642,36 @@ pub fn apply_annotations(base: &RgbaImage, annotations: &[Annotation]) -> RgbaIm
                 h,
                 color,
                 thickness,
+                filled,
             } => {
+                if *filled {
+                    draw_rect_filled(&mut out, *x, *y, *w, *h, *color);
+                }
                 draw_rect_outline(&mut out, *x, *y, *w, *h, *color, *thickness);
+            }
+            Annotation::Ellipse {
+                x,
+                y,
+                w,
+                h,
+                color,
+                thickness,
+                filled,
+            } => {
+                if *filled {
+                    draw_ellipse_filled(&mut out, *x, *y, *w, *h, *color);
+                }
+                draw_ellipse_outline(&mut out, *x, *y, *w, *h, *color, *thickness);
+            }
+            Annotation::ImageStamp {
+                x,
+                y,
+                w,
+                h,
+                image,
+                crisp,
+            } => {
+                draw_image_stamp(&mut out, *x, *y, *w, *h, image, *crisp);
             }
             Annotation::Arrow {
                 x1,
@@ -479,6 +709,16 @@ pub fn apply_annotations(base: &RgbaImage, annotations: &[Annotation]) -> RgbaIm
             } => {
                 draw_step_badge(&mut out, *x, *y, *number, *color, *radius);
             }
+            Annotation::Magnify {
+                cx,
+                cy,
+                radius,
+                zoom,
+            } => {
+                if let Some(ref src) = magnify_src {
+                    draw_magnify_lens(&mut out, src, *cx, *cy, *radius, *zoom);
+                }
+            }
             Annotation::Text {
                 x,
                 y,
@@ -489,12 +729,417 @@ pub fn apply_annotations(base: &RgbaImage, annotations: &[Annotation]) -> RgbaIm
             } => {
                 draw_text_callout(&mut out, *x, *y, text, *color, (*scale).max(1), *max_width);
             }
-            Annotation::Spotlight { .. } | Annotation::Blur { .. } | Annotation::Highlight { .. } => {
+            Annotation::Callout {
+                x,
+                y,
+                w,
+                h,
+                text,
+                color,
+                scale,
+            } => {
+                draw_speech_callout(&mut out, *x, *y, *w, *h, text, *color, (*scale).max(1));
             }
+            Annotation::Spotlight { .. }
+            | Annotation::Blur { .. }
+            | Annotation::Pixelate { .. }
+            | Annotation::SmartErase { .. }
+            | Annotation::Highlight { .. } => {}
         }
     }
 
     out
+}
+
+/// Samples the average opaque pixel color around the immediate perimeter of `(x, y, w, h)` for Smart Erase.
+pub fn sample_perimeter_color(img: &RgbaImage, x: f32, y: f32, w: f32, h: f32) -> [u8; 4] {
+    let iw = img.width() as i32;
+    let ih = img.height() as i32;
+    if iw <= 0 || ih <= 0 {
+        return [255, 255, 255, 255];
+    }
+    let x0 = (x.floor() as i32 - 2).clamp(0, iw - 1);
+    let y0 = (y.floor() as i32 - 2).clamp(0, ih - 1);
+    let x1 = ((x + w).ceil() as i32 + 1).clamp(0, iw - 1);
+    let y1 = ((y + h).ceil() as i32 + 1).clamp(0, ih - 1);
+
+    let mut sr = 0u64;
+    let mut sg = 0u64;
+    let mut sb = 0u64;
+    let mut count = 0u64;
+    for px in x0..=x1 {
+        for &py in &[y0, y1] {
+            let p = img.get_pixel(px as u32, py as u32).0;
+            sr += p[0] as u64;
+            sg += p[1] as u64;
+            sb += p[2] as u64;
+            count += 1;
+        }
+    }
+    for py in y0..=y1 {
+        for &px in &[x0, x1] {
+            let p = img.get_pixel(px as u32, py as u32).0;
+            sr += p[0] as u64;
+            sg += p[1] as u64;
+            sb += p[2] as u64;
+            count += 1;
+        }
+    }
+    if count == 0 {
+        return [255, 255, 255, 255];
+    }
+    [
+        (sr / count) as u8,
+        (sg / count) as u8,
+        (sb / count) as u8,
+        255,
+    ]
+}
+
+fn blur_rect(img: &mut RgbaImage, x: f32, y: f32, w: f32, h: f32, block_size: u32) {
+    let x0 = max(0, x.floor() as i32);
+    let y0 = max(0, y.floor() as i32);
+    let x1 = min(img.width() as i32, (x + w).ceil() as i32);
+    let y1 = min(img.height() as i32, (y + h).ceil() as i32);
+    if x1 <= x0 || y1 <= y0 {
+        return;
+    }
+    let rw = (x1 - x0) as usize;
+    let rh = (y1 - y0) as usize;
+    let radius = ((block_size / 2) as i32).clamp(3, 18);
+    let mut cur: Vec<[u8; 4]> = Vec::with_capacity(rw * rh);
+    for py in y0..y1 {
+        for px in x0..x1 {
+            cur.push(img.get_pixel(px as u32, py as u32).0);
+        }
+    }
+    let mut tmp = cur.clone();
+    for _pass in 0..2 {
+        for row in 0..rh {
+            for col in 0..rw {
+                let c0 = (col as i32 - radius).max(0) as usize;
+                let c1 = (col as i32 + radius).min(rw as i32 - 1) as usize;
+                let mut sr = 0u32;
+                let mut sg = 0u32;
+                let mut sb = 0u32;
+                let mut sa = 0u32;
+                let cnt = (c1 - c0 + 1) as u32;
+                for c in c0..=c1 {
+                    let p = cur[row * rw + c];
+                    sr += p[0] as u32;
+                    sg += p[1] as u32;
+                    sb += p[2] as u32;
+                    sa += p[3] as u32;
+                }
+                tmp[row * rw + col] = [
+                    (sr / cnt) as u8,
+                    (sg / cnt) as u8,
+                    (sb / cnt) as u8,
+                    (sa / cnt) as u8,
+                ];
+            }
+        }
+        for row in 0..rh {
+            for col in 0..rw {
+                let r0 = (row as i32 - radius).max(0) as usize;
+                let r1 = (row as i32 + radius).min(rh as i32 - 1) as usize;
+                let mut sr = 0u32;
+                let mut sg = 0u32;
+                let mut sb = 0u32;
+                let mut sa = 0u32;
+                let cnt = (r1 - r0 + 1) as u32;
+                for r in r0..=r1 {
+                    let p = tmp[r * rw + col];
+                    sr += p[0] as u32;
+                    sg += p[1] as u32;
+                    sb += p[2] as u32;
+                    sa += p[3] as u32;
+                }
+                cur[row * rw + col] = [
+                    (sr / cnt) as u8,
+                    (sg / cnt) as u8,
+                    (sb / cnt) as u8,
+                    (sa / cnt) as u8,
+                ];
+            }
+        }
+    }
+    for row in 0..rh {
+        for col in 0..rw {
+            img.put_pixel((x0 + col as i32) as u32, (y0 + row as i32) as u32, Rgba(cur[row * rw + col]));
+        }
+    }
+}
+
+fn fill_smart_erase(img: &mut RgbaImage, x: f32, y: f32, w: f32, h: f32, fill_color: [u8; 4]) {
+    let x0 = max(0, x.floor() as i32);
+    let y0 = max(0, y.floor() as i32);
+    let x1 = min(img.width() as i32, (x + w).ceil() as i32);
+    let y1 = min(img.height() as i32, (y + h).ceil() as i32);
+    for py in y0..y1 {
+        for px in x0..x1 {
+            img.put_pixel(px as u32, py as u32, Rgba(fill_color));
+        }
+    }
+}
+
+fn draw_ellipse_filled(img: &mut RgbaImage, x: f32, y: f32, w: f32, h: f32, color: [u8; 4]) {
+    let rx = (w * 0.5).max(1.0);
+    let ry = (h * 0.5).max(1.0);
+    let cx = x + rx;
+    let cy = y + ry;
+    let scale = (2.0 * rx * ry) / (rx + ry);
+    let fill_color = [color[0], color[1], color[2], ((color[3] as f32) * 0.42).round() as u8];
+    let min_x = x.floor() as i32;
+    let min_y = y.floor() as i32;
+    let max_x = (x + w).ceil() as i32;
+    let max_y = (y + h).ceil() as i32;
+    for py in min_y..=max_y {
+        for px in min_x..=max_x {
+            let dx = (px as f32 + 0.5) - cx;
+            let dy = (py as f32 + 0.5) - cy;
+            let norm = ((dx / rx).powi(2) + (dy / ry).powi(2)).sqrt();
+            let signed_dist = (norm - 1.0) * scale;
+            let cov = (0.7 - signed_dist).clamp(0.0, 1.0);
+            if cov > 0.001 {
+                blend_pixel(img, px, py, fill_color, cov);
+            }
+        }
+    }
+}
+
+fn draw_rect_filled(img: &mut RgbaImage, x: f32, y: f32, w: f32, h: f32, color: [u8; 4]) {
+    let fill_color = [color[0], color[1], color[2], ((color[3] as f32) * 0.42).round() as u8];
+    let x0 = x.floor() as i32;
+    let y0 = y.floor() as i32;
+    let x1 = (x + w).ceil() as i32;
+    let y1 = (y + h).ceil() as i32;
+    for py in max(0, y0)..min(img.height() as i32, y1) {
+        for px in max(0, x0)..min(img.width() as i32, x1) {
+            blend_pixel(img, px, py, fill_color, 1.0);
+        }
+    }
+}
+
+fn draw_image_stamp(
+    img: &mut RgbaImage,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    stamp: &RgbaImage,
+    crisp: bool,
+) {
+    let tw = w.round().max(4.0) as u32;
+    let th = h.round().max(4.0) as u32;
+    if stamp.width() == 0 || stamp.height() == 0 {
+        return;
+    }
+    let filter = if crisp {
+        FilterType::Nearest
+    } else {
+        FilterType::Triangle
+    };
+    let resized = if stamp.width() == tw && stamp.height() == th {
+        std::borrow::Cow::Borrowed(stamp)
+    } else {
+        std::borrow::Cow::Owned(image::imageops::resize(stamp, tw, th, filter))
+    };
+    let ox = x.round() as i32;
+    let oy = y.round() as i32;
+    for sy in 0..th as i32 {
+        let dy = oy + sy;
+        if dy < 0 || dy >= img.height() as i32 {
+            continue;
+        }
+        for sx in 0..tw as i32 {
+            let dx = ox + sx;
+            if dx < 0 || dx >= img.width() as i32 {
+                continue;
+            }
+            let sp = resized.get_pixel(sx as u32, sy as u32).0;
+            if sp[3] > 0 {
+                blend_pixel(img, dx, dy, sp, 1.0);
+            }
+        }
+    }
+}
+
+fn draw_speech_callout(
+    img: &mut RgbaImage,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    text: &str,
+    color: [u8; 4],
+    scale: u32,
+) {
+    let bw = w.max(48.0);
+    let bh = h.max(32.0);
+    let tail_h = (bh * 0.22).clamp(10.0, 22.0);
+    let body_h = (bh - tail_h).max(22.0);
+    let radius = 10.0f32.min(bw * 0.25).min(body_h * 0.4);
+    let fill = [15, 23, 42, 235];
+
+    // Rounded body
+    let x0 = x.floor() as i32;
+    let y0 = y.floor() as i32;
+    let x1 = (x + bw).ceil() as i32;
+    let y1 = (y + body_h).ceil() as i32;
+    for py in max(0, y0 - 2)..min(img.height() as i32, y1 + 2) {
+        for px in max(0, x0 - 2)..min(img.width() as i32, x1 + 2) {
+            let fx = px as f32 + 0.5;
+            let fy = py as f32 + 0.5;
+            let cx = fx.clamp(x + radius, x + bw - radius);
+            let cy = fy.clamp(y + radius, y + body_h - radius);
+            let d = (fx - cx).hypot(fy - cy) - radius;
+            if d <= 0.5 {
+                let cov = (0.5 - d).clamp(0.0, 1.0);
+                blend_pixel(img, px, py, fill, cov);
+            }
+            let border_dist = d.abs();
+            if border_dist <= 1.8 {
+                let bcov = (1.8 - border_dist).clamp(0.0, 1.0);
+                blend_pixel(img, px, py, color, bcov);
+            }
+        }
+    }
+
+    // Bottom-left pointer tail
+    let tx0 = x + (bw * 0.16).max(12.0);
+    let tx1 = (tx0 + 18.0).min(x + bw - 10.0);
+    let tip_x = x + (bw * 0.10).max(8.0);
+    let ty_top = y + body_h - 1.0;
+    let ty_bot = y + bh;
+    for py in max(0, ty_top.floor() as i32)..min(img.height() as i32, ty_bot.ceil() as i32 + 1) {
+        let t = ((py as f32 + 0.5 - ty_top) / (ty_bot - ty_top).max(1.0)).clamp(0.0, 1.0);
+        let lx = tx0 + (tip_x - tx0) * t;
+        let rx = tx1 + (tip_x - tx1) * t;
+        for px in max(0, lx.floor() as i32 - 2)..min(img.width() as i32, rx.ceil() as i32 + 2) {
+            let fx = px as f32 + 0.5;
+            if fx >= lx && fx <= rx {
+                blend_pixel(img, px, py, fill, 1.0);
+            }
+            if (fx - lx).abs() <= 1.4 || (fx - rx).abs() <= 1.4 {
+                blend_pixel(img, px, py, color, 1.0);
+            }
+        }
+    }
+
+    if !text.trim().is_empty() {
+        draw_text_callout(
+            img,
+            x + 10.0,
+            y + 6.0,
+            text,
+            [248, 250, 252, 255],
+            scale,
+            Some((bw - 20.0).max(40.0)),
+        );
+    }
+}
+
+fn draw_ellipse_outline(
+    img: &mut RgbaImage,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    color: [u8; 4],
+    thickness: f32,
+) {
+    let rx = (w * 0.5).max(1.0);
+    let ry = (h * 0.5).max(1.0);
+    let cx = x + rx;
+    let cy = y + ry;
+    let half_t = (thickness * 0.5).max(0.5);
+    let scale = (2.0 * rx * ry) / (rx + ry);
+
+    let min_x = (x - half_t - 2.0).floor() as i32;
+    let min_y = (y - half_t - 2.0).floor() as i32;
+    let max_x = (x + w + half_t + 2.0).ceil() as i32;
+    let max_y = (y + h + half_t + 2.0).ceil() as i32;
+
+    for py in min_y..=max_y {
+        for px in min_x..=max_x {
+            let dx = (px as f32 + 0.5) - cx;
+            let dy = (py as f32 + 0.5) - cy;
+            let norm = ((dx / rx).powi(2) + (dy / ry).powi(2)).sqrt();
+            let dist = ((norm - 1.0) * scale).abs();
+            let cov = (half_t + 0.7 - dist).clamp(0.0, 1.0);
+            if cov > 0.001 {
+                blend_pixel(img, px, py, color, cov);
+            }
+        }
+    }
+}
+
+fn draw_magnify_lens(
+    img: &mut RgbaImage,
+    src: &RgbaImage,
+    cx: f32,
+    cy: f32,
+    radius: f32,
+    zoom: f32,
+) {
+    let r = radius.max(12.0);
+    let z = zoom.max(1.1);
+    let sw = src.width() as i32;
+    let sh = src.height() as i32;
+    if sw <= 0 || sh <= 0 {
+        return;
+    }
+
+    let min_x = (cx - r - 4.0).floor() as i32;
+    let min_y = (cy - r - 4.0).floor() as i32;
+    let max_x = (cx + r + 4.0).ceil() as i32;
+    let max_y = (cy + r + 4.0).ceil() as i32;
+
+    for py in min_y..=max_y {
+        for px in min_x..=max_x {
+            if px < 0 || py < 0 || px >= img.width() as i32 || py >= img.height() as i32 {
+                continue;
+            }
+            let dx = (px as f32 + 0.5) - cx;
+            let dy = (py as f32 + 0.5) - cy;
+            let dist = (dx * dx + dy * dy).sqrt();
+            if dist <= r {
+                let sx = (cx + dx / z).clamp(0.0, (sw - 1) as f32);
+                let sy = (cy + dy / z).clamp(0.0, (sh - 1) as f32);
+                let x0 = sx.floor() as i32;
+                let y0 = sy.floor() as i32;
+                let x1 = (x0 + 1).min(sw - 1);
+                let y1 = (y0 + 1).min(sh - 1);
+                let fx = sx - x0 as f32;
+                let fy = sy - y0 as f32;
+
+                let p00 = src.get_pixel(x0 as u32, y0 as u32).0;
+                let p10 = src.get_pixel(x1 as u32, y0 as u32).0;
+                let p01 = src.get_pixel(x0 as u32, y1 as u32).0;
+                let p11 = src.get_pixel(x1 as u32, y1 as u32).0;
+
+                let mut sampled = [0u8; 4];
+                for c in 0..4 {
+                    let top = p00[c] as f32 * (1.0 - fx) + p10[c] as f32 * fx;
+                    let bot = p01[c] as f32 * (1.0 - fx) + p11[c] as f32 * fx;
+                    sampled[c] = (top * (1.0 - fy) + bot * fy).round().clamp(0.0, 255.0) as u8;
+                }
+                let cov = (r - dist).clamp(0.0, 1.0);
+                blend_pixel(img, px, py, sampled, cov);
+            }
+            let ring_dist = (dist - r).abs();
+            let white_cov = (1.5 - ring_dist).clamp(0.0, 1.0);
+            if white_cov > 0.001 {
+                blend_pixel(img, px, py, [248, 250, 252, 255], white_cov);
+            }
+            let outer_dist = (dist - (r + 1.8)).abs();
+            let dark_cov = (1.0 - outer_dist).clamp(0.0, 1.0);
+            if dark_cov > 0.001 {
+                blend_pixel(img, px, py, [15, 23, 42, 180], dark_cov);
+            }
+        }
+    }
 }
 
 fn blend_pixel(img: &mut RgbaImage, x: i32, y: i32, color: [u8; 4], coverage: f32) {
@@ -1342,6 +1987,7 @@ mod tests {
             h: 30.0,
             color: [0, 255, 0, 255],
             thickness: 2.0,
+            filled: false,
         });
         assert_eq!(hist.items().len(), 2);
         assert!(hist.undo());
@@ -1442,6 +2088,7 @@ mod tests {
             h: 25.0,
             color: [0, 255, 0, 255],
             thickness: 3.0,
+            filled: false,
         };
         assert!(rect.hit_test(45.0, 50.0, 8.0));
         rect.translate(-10.0, 10.0);
@@ -1574,5 +2221,135 @@ mod tests {
             .filter(|p| p.0[0] > 180 && p.0[1] > 180 && p.0[2] > 180)
             .count();
         assert!(bright > 40, "expected crisp rendered text pixels, got {bright}");
+    }
+
+    #[test]
+    fn resize_rect_bounds_and_shift_constrain_work() {
+        let mut rect = Annotation::Rect {
+            x: 10.0,
+            y: 20.0,
+            w: 40.0,
+            h: 30.0,
+            color: [255, 0, 0, 255],
+            thickness: 2.0,
+            filled: false,
+        };
+        assert!(rect.is_box_resizable());
+        assert!(rect.set_filled(true));
+        assert!(rect.set_rect_bounds(15.0, 25.0, 3.0, 60.0));
+        assert_eq!(rect.bounding_box(), (15.0, 25.0, 8.0, 60.0));
+
+        for mut ann in [
+            Annotation::Ellipse {
+                x: 0.0,
+                y: 0.0,
+                w: 20.0,
+                h: 20.0,
+                color: [0, 255, 0, 255],
+                thickness: 2.0,
+                filled: false,
+            },
+            Annotation::Blur {
+                x: 0.0,
+                y: 0.0,
+                w: 20.0,
+                h: 20.0,
+                block_size: 12,
+                label: None,
+            },
+            Annotation::Pixelate {
+                x: 0.0,
+                y: 0.0,
+                w: 20.0,
+                h: 20.0,
+                block_size: 12,
+            },
+            Annotation::SmartErase {
+                x: 0.0,
+                y: 0.0,
+                w: 20.0,
+                h: 20.0,
+                fill_color: [255, 255, 255, 255],
+            },
+        ] {
+            assert!(ann.is_box_resizable());
+            assert!(ann.set_rect_bounds(5.0, 6.0, 50.0, 40.0));
+            assert_eq!(ann.bounding_box(), (5.0, 6.0, 50.0, 40.0));
+        }
+
+        let mut mag = Annotation::Magnify {
+            cx: 50.0,
+            cy: 50.0,
+            radius: 24.0,
+            zoom: 2.0,
+        };
+        assert!(mag.is_box_resizable());
+        assert!(mag.set_rect_bounds(10.0, 20.0, 80.0, 60.0));
+        assert_eq!(mag.bounding_box(), (10.0, 10.0, 80.0, 80.0));
+
+        // 45-degree angle snapping
+        let (hx, hy) = constrain_drag_point(100.0, 100.0, 150.0, 103.0, true);
+        assert!((hy - 100.0).abs() < 0.01 && hx > 140.0);
+        let (dx, dy) = constrain_drag_point(100.0, 100.0, 142.0, 138.0, true);
+        assert!(((dx - 100.0) - (dy - 100.0)).abs() < 0.01);
+
+        // 1:1 square snapping (positive and negative quadrants)
+        assert_eq!(
+            constrain_drag_point(10.0, 20.0, 40.0, 35.0, false),
+            (40.0, 50.0)
+        );
+        assert_eq!(
+            constrain_drag_point(50.0, 50.0, 20.0, 40.0, false),
+            (20.0, 20.0)
+        );
+    }
+
+    #[test]
+    fn filled_shapes_callout_and_image_stamp_render_cleanly() {
+        let base = RgbaImage::from_pixel(240, 180, Rgba([20, 24, 32, 255]));
+        let stamp_img = RgbaImage::from_pixel(16, 16, Rgba([255, 255, 255, 255]));
+        let anns = [
+            Annotation::Rect {
+                x: 10.0,
+                y: 10.0,
+                w: 50.0,
+                h: 40.0,
+                color: [239, 68, 68, 255],
+                thickness: 2.0,
+                filled: true,
+            },
+            Annotation::Ellipse {
+                x: 70.0,
+                y: 10.0,
+                w: 50.0,
+                h: 40.0,
+                color: [56, 189, 248, 255],
+                thickness: 2.0,
+                filled: true,
+            },
+            Annotation::Callout {
+                x: 15.0,
+                y: 70.0,
+                w: 130.0,
+                h: 65.0,
+                text: "Look here".into(),
+                color: [56, 189, 248, 255],
+                scale: 2,
+            },
+            Annotation::ImageStamp {
+                x: 165.0,
+                y: 20.0,
+                w: 48.0,
+                h: 48.0,
+                image: stamp_img,
+                crisp: true,
+            },
+        ];
+        let out = apply_annotations(&base, &anns);
+        assert!(out.get_pixel(35, 30).0[0] > 80);
+        assert!(out.get_pixel(95, 30).0[2] > 80);
+        assert_eq!(out.get_pixel(185, 40).0, [255, 255, 255, 255]);
+        assert!(anns[2].hit_test(60.0, 95.0, 4.0));
+        assert!(anns[3].hit_test(185.0, 40.0, 4.0));
     }
 }

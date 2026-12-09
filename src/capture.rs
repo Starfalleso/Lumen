@@ -11,7 +11,7 @@ use anyhow::{Context, Result, anyhow};
 use gpui::{RenderImage};
 use image::{Frame, ImageBuffer, ImageFormat, Rgba, RgbaImage};
 use smallvec::SmallVec;
-use windows::Win32::Foundation::{BOOL, HWND, LPARAM, POINT, RECT};
+use windows::Win32::Foundation::{BOOL, HGLOBAL, HWND, LPARAM, POINT, RECT};
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0};
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAP_READ,
@@ -34,9 +34,12 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
 use windows::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
+    CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
+    RegisterClipboardFormatW, SetClipboardData,
 };
-use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
+use windows::Win32::System::Memory::{
+    GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
+};
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::UI::Controls::Dialogs::{
     GetSaveFileNameW, OFN_NOCHANGEDIR, OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST, OPENFILENAMEW,
@@ -168,6 +171,7 @@ impl MonitorCapture {
     }
 
     /// Formats the pixel at monitor-local `(lx, ly)` as `#RRGGBB`.
+    #[allow(dead_code)]
     pub fn hex_color(&self, lx: i32, ly: i32) -> Option<String> {
         let [r, g, b, _] = self.pixel_rgba(lx, ly)?;
         Some(format_hex_rgb(r, g, b))
@@ -786,6 +790,146 @@ pub fn copy_image_to_clipboard(img: &RgbaImage) -> Result<()> {
     }
 }
 
+/// Reads UTF-8 text from the Windows clipboard (`CF_UNICODETEXT`), if present.
+pub fn read_text_from_clipboard() -> Result<String> {
+    unsafe {
+        if IsClipboardFormatAvailable(13).is_err() {
+            return Err(anyhow!("no text in clipboard"));
+        }
+        OpenClipboard(None).context("OpenClipboard failed")?;
+        let res = (|| -> Result<String> {
+            let handle = GetClipboardData(13).context("GetClipboardData(CF_UNICODETEXT) failed")?;
+            let hglobal = HGLOBAL(handle.0 as *mut _);
+            let ptr = GlobalLock(hglobal) as *const u16;
+            if ptr.is_null() {
+                return Err(anyhow!("GlobalLock failed"));
+            }
+            let max_u16 = (GlobalSize(hglobal) / 2).max(1);
+            let slice = std::slice::from_raw_parts(ptr, max_u16);
+            let len = slice.iter().position(|&c| c == 0).unwrap_or(max_u16);
+            let text = String::from_utf16_lossy(&slice[..len]);
+            let _ = GlobalUnlock(hglobal);
+            Ok(text)
+        })();
+        let _ = CloseClipboard();
+        res
+    }
+}
+
+/// Reads an `RgbaImage` from the Windows clipboard (`"PNG"`, `CF_DIBV5`, or `CF_DIB`).
+pub fn read_image_from_clipboard() -> Result<RgbaImage> {
+    unsafe {
+        let png_fmt = RegisterClipboardFormatW(w!("PNG"));
+        let has_png = png_fmt != 0 && IsClipboardFormatAvailable(png_fmt).is_ok();
+        let has_dibv5 = IsClipboardFormatAvailable(17).is_ok();
+        let has_dib = IsClipboardFormatAvailable(8).is_ok();
+        if !has_png && !has_dibv5 && !has_dib {
+            return Err(anyhow!("no image in clipboard"));
+        }
+
+        OpenClipboard(None).context("OpenClipboard failed")?;
+        let res = (|| -> Result<RgbaImage> {
+            if has_png {
+                if let Ok(handle) = GetClipboardData(png_fmt) {
+                    let hglobal = HGLOBAL(handle.0 as *mut _);
+                    let size = GlobalSize(hglobal);
+                    let ptr = GlobalLock(hglobal) as *const u8;
+                    if !ptr.is_null() && size > 0 {
+                        let bytes = std::slice::from_raw_parts(ptr, size).to_vec();
+                        let _ = GlobalUnlock(hglobal);
+                        if let Ok(dyn_img) = image::load_from_memory_with_format(&bytes, ImageFormat::Png) {
+                            return Ok(dyn_img.to_rgba8());
+                        }
+                    } else if !ptr.is_null() {
+                        let _ = GlobalUnlock(hglobal);
+                    }
+                }
+            }
+
+            let fmt = if has_dibv5 { 17 } else { 8 };
+            let handle = GetClipboardData(fmt).context("GetClipboardData(DIB) failed")?;
+            let hglobal = HGLOBAL(handle.0 as *mut _);
+            let size = GlobalSize(hglobal);
+            let ptr = GlobalLock(hglobal) as *const u8;
+            if ptr.is_null() || size < size_of::<BITMAPINFOHEADER>() {
+                if !ptr.is_null() {
+                    let _ = GlobalUnlock(hglobal);
+                }
+                return Err(anyhow!("invalid clipboard DIB"));
+            }
+            let bytes = std::slice::from_raw_parts(ptr, size).to_vec();
+            let _ = GlobalUnlock(hglobal);
+            decode_dib_to_rgba(&bytes)
+        })();
+        let _ = CloseClipboard();
+        res
+    }
+}
+
+fn decode_dib_to_rgba(bytes: &[u8]) -> Result<RgbaImage> {
+    if bytes.len() < size_of::<BITMAPINFOHEADER>() {
+        return Err(anyhow!("DIB header too short"));
+    }
+    let hdr = unsafe { &*(bytes.as_ptr() as *const BITMAPINFOHEADER) };
+    let header_size = hdr.biSize as usize;
+    if header_size < size_of::<BITMAPINFOHEADER>() || header_size > bytes.len() {
+        return Err(anyhow!("unsupported DIB header size"));
+    }
+    let width = hdr.biWidth;
+    let height_raw = hdr.biHeight;
+    if width <= 0 || height_raw == 0 {
+        return Err(anyhow!("invalid DIB dimensions"));
+    }
+    let top_down = height_raw < 0;
+    let height = height_raw.unsigned_abs() as usize;
+    let w = width as usize;
+    let bpp = hdr.biBitCount;
+    if bpp != 32 && bpp != 24 {
+        return Err(anyhow!("unsupported clipboard DIB bit depth: {bpp}"));
+    }
+
+    // BI_BITFIELDS (3) on a 40-byte BITMAPINFOHEADER stores 3 DWORD color masks after the header.
+    let mask_bytes = if hdr.biCompression == BI_BITFIELDS.0 && header_size == size_of::<BITMAPINFOHEADER>() {
+        12
+    } else {
+        0
+    };
+    let pixel_offset = header_size + mask_bytes;
+    let row_stride = ((w * (bpp as usize) + 31) / 32) * 4;
+    if pixel_offset + row_stride * height > bytes.len() {
+        return Err(anyhow!("truncated clipboard DIB pixel buffer"));
+    }
+
+    let pixels = &bytes[pixel_offset..];
+    let mut out = RgbaImage::new(w as u32, height as u32);
+    let mut has_nonzero_alpha = false;
+    for y in 0..height {
+        let src_y = if top_down { y } else { height - 1 - y };
+        let row = &pixels[src_y * row_stride..src_y * row_stride + row_stride];
+        for x in 0..w {
+            let (r, g, b, a) = if bpp == 32 {
+                let i = x * 4;
+                let a = row[i + 3];
+                if a != 0 {
+                    has_nonzero_alpha = true;
+                }
+                (row[i + 2], row[i + 1], row[i], a)
+            } else {
+                let i = x * 3;
+                has_nonzero_alpha = true;
+                (row[i + 2], row[i + 1], row[i], 255)
+            };
+            out.put_pixel(x as u32, y as u32, Rgba([r, g, b, a]));
+        }
+    }
+    if bpp == 32 && !has_nonzero_alpha {
+        for p in out.pixels_mut() {
+            p.0[3] = 255;
+        }
+    }
+    Ok(out)
+}
+
 /// Copies UTF-8 text to the Windows clipboard as `CF_UNICODETEXT`.
 pub fn copy_text_to_clipboard(text: &str) -> Result<()> {
     let mut wide: Vec<u16> = text.encode_utf16().collect();
@@ -1057,6 +1201,9 @@ pub fn capture_screen_rect_rgba(rect: PhysicalRect) -> Result<RgbaImage> {
 pub fn send_scroll_wheel_at(screen_x: i32, screen_y: i32, wheel_delta: i32) {
     unsafe {
         let _ = SetCursorPos(screen_x, screen_y);
+        if wheel_delta == 0 {
+            return;
+        }
         let input = INPUT {
             r#type: INPUT_MOUSE,
             Anonymous: INPUT_0 {

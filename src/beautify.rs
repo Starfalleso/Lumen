@@ -6,8 +6,8 @@ use anyhow::Result;
 use gpui::{
     AnyWindowHandle, App, AppContext, Bounds, Context, Corners, CursorStyle, FocusHandle,
     KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, Pixels,
-    Point, Render, RenderImage, SharedString, Window, WindowBounds, WindowOptions, canvas, div,
-    prelude::*, px, rgb, size,
+    Point, Render, RenderImage, ScrollDelta, ScrollWheelEvent, SharedString, Window, WindowBounds,
+    WindowOptions, canvas, div, prelude::*, px, rgb, size,
 };
 use image::imageops::FilterType;
 use image::{Rgba, RgbaImage};
@@ -40,12 +40,17 @@ pub enum StudioTool {
     Arrow,
     Line,
     Rect,
+    Ellipse,
     Pen,
     Highlight,
     Text,
+    Callout,
     Step,
     Spotlight,
+    Magnify,
     Blur,
+    Pixelate,
+    SmartErase,
     Crop,
 }
 
@@ -692,9 +697,150 @@ fn draw_rounded_inner_border(
 
 const STUDIO_WIN_W: f32 = 1140.0;
 const STUDIO_WIN_H: f32 = 760.0;
-const TOOLBAR_H: f32 = 78.0;
-const SIDEBAR_W: f32 = 290.0;
-const CANVAS_PAD: f32 = 18.0;
+const SIDEBAR_W: f32 = 268.0;
+const CANVAS_PAD: f32 = 56.0;
+const COLOR_WHEEL_SIZE: u32 = 160;
+
+fn hsv_to_rgb(h_deg: f32, s: f32, v: f32) -> [u8; 3] {
+    let h = (h_deg.rem_euclid(360.0)) / 60.0;
+    let c = v * s;
+    let x = c * (1.0 - (h % 2.0 - 1.0).abs());
+    let m = v - c;
+    let (r1, g1, b1) = if h < 1.0 {
+        (c, x, 0.0)
+    } else if h < 2.0 {
+        (x, c, 0.0)
+    } else if h < 3.0 {
+        (0.0, c, x)
+    } else if h < 4.0 {
+        (0.0, x, c)
+    } else if h < 5.0 {
+        (x, 0.0, c)
+    } else {
+        (c, 0.0, x)
+    };
+    [
+        ((r1 + m) * 255.0).round().clamp(0.0, 255.0) as u8,
+        ((g1 + m) * 255.0).round().clamp(0.0, 255.0) as u8,
+        ((b1 + m) * 255.0).round().clamp(0.0, 255.0) as u8,
+    ]
+}
+
+fn build_color_wheel_image(size: u32, value: f32) -> Arc<RenderImage> {
+    let mut img = RgbaImage::new(size, size);
+    let r = size as f32 * 0.5;
+    let center = r - 0.5;
+    for y in 0..size {
+        for x in 0..size {
+            let dx = x as f32 - center;
+            let dy = y as f32 - center;
+            let dist = (dx * dx + dy * dy).sqrt();
+            if dist <= r {
+                let sat = (dist / r).clamp(0.0, 1.0);
+                let hue = dy.atan2(dx).to_degrees().rem_euclid(360.0);
+                let [rr, gg, bb] = hsv_to_rgb(hue, sat, value);
+                let edge_alpha = (r - dist).clamp(0.0, 1.5) / 1.5;
+                let a = (edge_alpha * 255.0).round().clamp(0.0, 255.0) as u8;
+                img.put_pixel(x, y, Rgba([rr, gg, bb, a]));
+            } else {
+                img.put_pixel(x, y, Rgba([0, 0, 0, 0]));
+            }
+        }
+    }
+    rgba_to_render_image(&img)
+}
+
+fn rgb_to_hsv(r: u8, g: u8, b: u8) -> (f32, f32, f32) {
+    let rf = r as f32 / 255.0;
+    let gf = g as f32 / 255.0;
+    let bf = b as f32 / 255.0;
+    let max = rf.max(gf).max(bf);
+    let min = rf.min(gf).min(bf);
+    let d = max - min;
+    let hue = if d < 1e-5 {
+        0.0
+    } else if (max - rf).abs() < 1e-5 {
+        60.0 * (((gf - bf) / d) % 6.0)
+    } else if (max - gf).abs() < 1e-5 {
+        60.0 * (((bf - rf) / d) + 2.0)
+    } else {
+        60.0 * (((rf - gf) / d) + 4.0)
+    }
+    .rem_euclid(360.0);
+    let sat = if max < 1e-5 { 0.0 } else { d / max };
+    (hue, sat, max)
+}
+
+fn rgb_to_hsl(r: u8, g: u8, b: u8) -> (u16, u8, u8) {
+    let rf = r as f32 / 255.0;
+    let gf = g as f32 / 255.0;
+    let bf = b as f32 / 255.0;
+    let max = rf.max(gf).max(bf);
+    let min = rf.min(gf).min(bf);
+    let l = (max + min) * 0.5;
+    let d = max - min;
+    if d < 1e-5 {
+        return (0, 0, (l * 100.0).round() as u8);
+    }
+    let s = d / (1.0 - (2.0 * l - 1.0).abs());
+    let h = if (max - rf).abs() < 1e-5 {
+        60.0 * (((gf - bf) / d) % 6.0)
+    } else if (max - gf).abs() < 1e-5 {
+        60.0 * (((bf - rf) / d) + 2.0)
+    } else {
+        60.0 * (((rf - gf) / d) + 4.0)
+    }
+    .rem_euclid(360.0);
+    (
+        h.round() as u16 % 360,
+        (s * 100.0).round().clamp(0.0, 100.0) as u8,
+        (l * 100.0).round().clamp(0.0, 100.0) as u8,
+    )
+}
+
+fn parse_color_input(raw: &str) -> Option<[u8; 4]> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if s.contains(',') {
+        let parts: Vec<&str> = s.split(',').map(str::trim).collect();
+        if parts.len() == 3 {
+            let r = parts[0].parse::<u8>().ok()?;
+            let g = parts[1].parse::<u8>().ok()?;
+            let b = parts[2].parse::<u8>().ok()?;
+            return Some([r, g, b, 255]);
+        }
+        return None;
+    }
+    let hex = s.strip_prefix('#').unwrap_or(s);
+    if hex.len() == 6 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+        let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+        let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+        return Some([r, g, b, 255]);
+    }
+    if hex.len() == 3 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        let r = u8::from_str_radix(&hex[0..1], 16).ok()? * 17;
+        let g = u8::from_str_radix(&hex[1..2], 16).ok()? * 17;
+        let b = u8::from_str_radix(&hex[2..3], 16).ok()? * 17;
+        return Some([r, g, b, 255]);
+    }
+    None
+}
+
+fn build_brightness_bar_image(width: u32, height: u32, hue: f32, sat: f32) -> Arc<RenderImage> {
+    let mut img = RgbaImage::new(width.max(1), height.max(1));
+    let denom = (width.saturating_sub(1)).max(1) as f32;
+    for x in 0..width.max(1) {
+        let val = (x as f32 / denom).clamp(0.0, 1.0);
+        let [rr, gg, bb] = hsv_to_rgb(hue, sat, val);
+        for y in 0..height.max(1) {
+            img.put_pixel(x, y, Rgba([rr, gg, bb, 255]));
+        }
+    }
+    rgba_to_render_image(&img)
+}
 
 #[allow(clippy::too_many_arguments)]
 fn map_canvas_point_to_source(
@@ -820,6 +966,9 @@ struct PendingText {
     buffer: String,
     scale: u32,
     max_width: Option<f32>,
+    is_callout: bool,
+    callout_w: f32,
+    callout_h: f32,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -847,6 +996,22 @@ struct EndpointDrag {
     snapshot_saved: bool,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct ResizeBoxDrag {
+    index: usize,
+    anchor_x: f32,
+    anchor_y: f32,
+    is_magnify: bool,
+    snapshot_saved: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SidebarTab {
+    Frame,
+    Style,
+    Layers,
+}
+
 struct StudioView {
     original_source: RgbaImage,
     full_source: RgbaImage,
@@ -857,6 +1022,7 @@ struct StudioView {
     history: AnnotationHistory,
     tool: StudioTool,
     stroke_preset: StrokePreset,
+    shape_filled: bool,
     active_color: [u8; 4],
     text_scale: u32,
     text_box_width: Option<f32>,
@@ -872,9 +1038,39 @@ struct StudioView {
     move_drag: Option<MoveAnnotationDrag>,
     resize_text_drag: Option<ResizeTextDrag>,
     endpoint_drag: Option<EndpointDrag>,
+    resize_box_drag: Option<ResizeBoxDrag>,
     selected_annotation: Option<usize>,
     pending_text: Option<PendingText>,
     export_format: ExportImageFormat,
+    sidebar_tab: SidebarTab,
+    sidebar_collapsed: bool,
+    color_picker_open: bool,
+    color_wheel_hue: f32,
+    color_wheel_sat: f32,
+    color_wheel_val: f32,
+    color_wheel_image: Arc<RenderImage>,
+    color_wheel_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    color_wheel_dragging: bool,
+    brightness_bar_image: Arc<RenderImage>,
+    brightness_bar_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    brightness_dragging: bool,
+    hex_input_active: bool,
+    hex_input_buf: String,
+    recent_colors: Vec<[u8; 4]>,
+    eyedropper_active: bool,
+    canvas_zoom: f32,
+    canvas_pan: (f32, f32),
+    pan_drag: Option<(f32, f32)>,
+    space_held: bool,
+    qr_open: bool,
+    qr_input_active: bool,
+    qr_input_buf: String,
+    qr_cursor: usize,
+    qr_sel_anchor: Option<usize>,
+    qr_selecting: bool,
+    qr_scroll_x: Rc<Cell<f32>>,
+    qr_input_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    hovered_tool: Option<(usize, &'static str)>,
     toast: Option<String>,
 }
 
@@ -918,6 +1114,7 @@ impl StudioView {
             history: AnnotationHistory::default(),
             tool: initial_tool,
             stroke_preset: StrokePreset::Medium,
+            shape_filled: false,
             active_color: [248, 250, 252, 255],
             text_scale: 3,
             text_box_width: None,
@@ -933,9 +1130,39 @@ impl StudioView {
             move_drag: None,
             resize_text_drag: None,
             endpoint_drag: None,
+            resize_box_drag: None,
             selected_annotation: None,
             pending_text: None,
             export_format: ExportImageFormat::Png,
+            sidebar_tab: SidebarTab::Frame,
+            sidebar_collapsed: true,
+            color_picker_open: false,
+            color_wheel_hue: 210.0,
+            color_wheel_sat: 0.02,
+            color_wheel_val: 0.99,
+            color_wheel_image: build_color_wheel_image(COLOR_WHEEL_SIZE, 0.99),
+            color_wheel_bounds: Rc::new(Cell::new(None)),
+            color_wheel_dragging: false,
+            brightness_bar_image: build_brightness_bar_image(COLOR_WHEEL_SIZE, 14, 210.0, 0.02),
+            brightness_bar_bounds: Rc::new(Cell::new(None)),
+            brightness_dragging: false,
+            hex_input_active: false,
+            hex_input_buf: "#F8FAFC".to_owned(),
+            recent_colors: Vec::new(),
+            eyedropper_active: false,
+            canvas_zoom: 1.0,
+            canvas_pan: (0.0, 0.0),
+            pan_drag: None,
+            space_held: false,
+            qr_open: false,
+            qr_input_active: false,
+            qr_input_buf: String::new(),
+            qr_cursor: 0,
+            qr_sel_anchor: None,
+            qr_selecting: false,
+            qr_scroll_x: Rc::new(Cell::new(0.0)),
+            qr_input_bounds: Rc::new(Cell::new(None)),
+            hovered_tool: None,
             toast: None,
         };
         view.rebuild_preview(None);
@@ -1011,6 +1238,7 @@ impl StudioView {
                     h,
                     color,
                     thickness,
+                    filled,
                 } => Annotation::Rect {
                     x: x * sc,
                     y: y * sc,
@@ -1018,6 +1246,7 @@ impl StudioView {
                     h: h * sc,
                     color: *color,
                     thickness: (*thickness * sc).max(1.5),
+                    filled: *filled,
                 },
                 Annotation::Text {
                     x,
@@ -1033,6 +1262,38 @@ impl StudioView {
                     color: *color,
                     scale: ((*scale as f32) * sc).round().max(1.0) as u32,
                     max_width: max_width.map(|mw| mw * sc),
+                },
+                Annotation::Callout {
+                    x,
+                    y,
+                    w,
+                    h,
+                    text,
+                    color,
+                    scale,
+                } => Annotation::Callout {
+                    x: x * sc,
+                    y: y * sc,
+                    w: w * sc,
+                    h: h * sc,
+                    text: text.clone(),
+                    color: *color,
+                    scale: ((*scale as f32) * sc).round().max(1.0) as u32,
+                },
+                Annotation::ImageStamp {
+                    x,
+                    y,
+                    w,
+                    h,
+                    image,
+                    crisp,
+                } => Annotation::ImageStamp {
+                    x: x * sc,
+                    y: y * sc,
+                    w: w * sc,
+                    h: h * sc,
+                    image: image.clone(),
+                    crisp: *crisp,
                 },
                 Annotation::StepBadge {
                     x,
@@ -1053,6 +1314,34 @@ impl StudioView {
                     w: w * sc,
                     h: h * sc,
                 },
+                Annotation::Ellipse {
+                    x,
+                    y,
+                    w,
+                    h,
+                    color,
+                    thickness,
+                    filled,
+                } => Annotation::Ellipse {
+                    x: x * sc,
+                    y: y * sc,
+                    w: w * sc,
+                    h: h * sc,
+                    color: *color,
+                    thickness: (*thickness * sc).max(1.5),
+                    filled: *filled,
+                },
+                Annotation::Magnify {
+                    cx,
+                    cy,
+                    radius,
+                    zoom,
+                } => Annotation::Magnify {
+                    cx: cx * sc,
+                    cy: cy * sc,
+                    radius: (*radius * sc).max(12.0),
+                    zoom: *zoom,
+                },
                 Annotation::Blur {
                     x,
                     y,
@@ -1067,6 +1356,32 @@ impl StudioView {
                     h: h * sc,
                     block_size: ((*block_size as f32) * sc).round().max(4.0) as u32,
                     label: label.clone(),
+                },
+                Annotation::Pixelate {
+                    x,
+                    y,
+                    w,
+                    h,
+                    block_size,
+                } => Annotation::Pixelate {
+                    x: x * sc,
+                    y: y * sc,
+                    w: w * sc,
+                    h: h * sc,
+                    block_size: ((*block_size as f32) * sc).round().max(4.0) as u32,
+                },
+                Annotation::SmartErase {
+                    x,
+                    y,
+                    w,
+                    h,
+                    fill_color,
+                } => Annotation::SmartErase {
+                    x: x * sc,
+                    y: y * sc,
+                    w: w * sc,
+                    h: h * sc,
+                    fill_color: *fill_color,
                 },
             })
             .collect();
@@ -1111,6 +1426,7 @@ impl StudioView {
                         h,
                         color,
                         thickness,
+                        filled,
                     } => Annotation::Rect {
                         x: x * sc,
                         y: y * sc,
@@ -1118,12 +1434,41 @@ impl StudioView {
                         h: h * sc,
                         color,
                         thickness: (thickness * sc).max(1.5),
+                        filled,
                     },
                     Annotation::Spotlight { x, y, w, h } => Annotation::Spotlight {
                         x: x * sc,
                         y: y * sc,
                         w: w * sc,
                         h: h * sc,
+                    },
+                    Annotation::Ellipse {
+                        x,
+                        y,
+                        w,
+                        h,
+                        color,
+                        thickness,
+                        filled,
+                    } => Annotation::Ellipse {
+                        x: x * sc,
+                        y: y * sc,
+                        w: w * sc,
+                        h: h * sc,
+                        color,
+                        thickness: (thickness * sc).max(1.5),
+                        filled,
+                    },
+                    Annotation::Magnify {
+                        cx,
+                        cy,
+                        radius,
+                        zoom,
+                    } => Annotation::Magnify {
+                        cx: cx * sc,
+                        cy: cy * sc,
+                        radius: (radius * sc).max(12.0),
+                        zoom,
                     },
                     Annotation::Blur {
                         x,
@@ -1139,6 +1484,32 @@ impl StudioView {
                         h: h * sc,
                         block_size: ((block_size as f32) * sc).round().max(4.0) as u32,
                         label,
+                    },
+                    Annotation::Pixelate {
+                        x,
+                        y,
+                        w,
+                        h,
+                        block_size,
+                    } => Annotation::Pixelate {
+                        x: x * sc,
+                        y: y * sc,
+                        w: w * sc,
+                        h: h * sc,
+                        block_size: ((block_size as f32) * sc).round().max(4.0) as u32,
+                    },
+                    Annotation::SmartErase {
+                        x,
+                        y,
+                        w,
+                        h,
+                        fill_color,
+                    } => Annotation::SmartErase {
+                        x: x * sc,
+                        y: y * sc,
+                        w: w * sc,
+                        h: h * sc,
+                        fill_color,
                     },
                     other => other,
                 });
@@ -1167,18 +1538,31 @@ impl StudioView {
             }
         }
         if let Some(ref pending) = self.pending_text {
-            list.push(Annotation::Text {
-                x: pending.x * sc,
-                y: pending.y * sc,
-                text: if pending.buffer.is_empty() {
-                    "TYPE...".to_owned()
-                } else {
-                    pending.buffer.clone()
-                },
-                color: self.active_color,
-                scale: ((pending.scale as f32) * sc).round().max(1.0) as u32,
-                max_width: pending.max_width.map(|mw| mw * sc),
-            });
+            let txt = if pending.buffer.is_empty() {
+                "TYPE...".to_owned()
+            } else {
+                pending.buffer.clone()
+            };
+            if pending.is_callout {
+                list.push(Annotation::Callout {
+                    x: pending.x * sc,
+                    y: pending.y * sc,
+                    w: pending.callout_w * sc,
+                    h: pending.callout_h * sc,
+                    text: txt,
+                    color: self.active_color,
+                    scale: ((pending.scale as f32) * sc).round().max(1.0) as u32,
+                });
+            } else {
+                list.push(Annotation::Text {
+                    x: pending.x * sc,
+                    y: pending.y * sc,
+                    text: txt,
+                    color: self.active_color,
+                    scale: ((pending.scale as f32) * sc).round().max(1.0) as u32,
+                    max_width: pending.max_width.map(|mw| mw * sc),
+                });
+            }
         }
         if let Some(sel_idx) = self.selected_annotation {
             if let Some(ann) = self.history.items().get(sel_idx) {
@@ -1190,6 +1574,7 @@ impl StudioView {
                     h: (bh + 12.0) * sc,
                     color: [56, 189, 248, 220],
                     thickness: 1.5,
+                    filled: false,
                 });
                 match ann {
                     Annotation::Text { .. } => {
@@ -1201,6 +1586,7 @@ impl StudioView {
                             h: 10.0,
                             color: [255, 255, 255, 255],
                             thickness: 2.5,
+                            filled: false,
                         });
                         // Bottom-right corner font-size & width handle
                         list.push(Annotation::Rect {
@@ -1210,6 +1596,7 @@ impl StudioView {
                             h: 10.0,
                             color: [56, 189, 248, 255],
                             thickness: 3.0,
+                            filled: false,
                         });
                     }
                     Annotation::Arrow { x1, y1, x2, y2, .. }
@@ -1222,6 +1609,25 @@ impl StudioView {
                                 h: 10.0,
                                 color: [56, 189, 248, 255],
                                 thickness: 2.5,
+                                filled: false,
+                            });
+                        }
+                    }
+                    other if other.is_box_resizable() => {
+                        for (hx, hy) in [
+                            (bx, by),
+                            (bx + bw, by),
+                            (bx, by + bh),
+                            (bx + bw, by + bh),
+                        ] {
+                            list.push(Annotation::Rect {
+                                x: hx * sc - 5.0,
+                                y: hy * sc - 5.0,
+                                w: 10.0,
+                                h: 10.0,
+                                color: [56, 189, 248, 255],
+                                thickness: 2.5,
+                                filled: false,
                             });
                         }
                     }
@@ -1315,13 +1721,34 @@ impl StudioView {
             mx,
             my,
             CANVAS_PAD,
-            TOOLBAR_H + CANVAS_PAD,
-            (win_w - SIDEBAR_W - CANVAS_PAD * 2.0).max(1.0),
-            (win_h - TOOLBAR_H - CANVAS_PAD * 2.0).max(1.0),
+            CANVAS_PAD,
+            (win_w - CANVAS_PAD * 2.0).max(1.0),
+            (win_h - CANVAS_PAD * 2.0).max(1.0),
             &preview_layout,
             self.full_source.width(),
             self.full_source.height(),
         )
+    }
+
+    fn on_canvas_scroll(
+        &mut self,
+        event: &ScrollWheelEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !event.modifiers.control {
+            return;
+        }
+        let delta_y = match event.delta {
+            ScrollDelta::Lines(pt) => pt.y,
+            ScrollDelta::Pixels(pt) => f32::from(pt.y),
+        };
+        if delta_y.abs() <= f32::EPSILON {
+            return;
+        }
+        let factor = if delta_y > 0.0 { 1.12 } else { 1.0 / 1.12 };
+        self.canvas_zoom = (self.canvas_zoom * factor).clamp(0.5, 4.0);
+        cx.notify();
     }
 
     fn build_annotation_from_drag(&self, drag: &DragShape) -> Option<Annotation> {
@@ -1375,6 +1802,21 @@ impl StudioView {
                     h,
                     color: self.active_color,
                     thickness: 3.5 * thick_mult * self.stroke_scale(),
+                    filled: self.shape_filled,
+                })
+            }
+            StudioTool::Ellipse => {
+                if w < 4.0 || h < 4.0 {
+                    return None;
+                }
+                Some(Annotation::Ellipse {
+                    x: min_x,
+                    y: min_y,
+                    w,
+                    h,
+                    color: self.active_color,
+                    thickness: 3.5 * thick_mult * self.stroke_scale(),
+                    filled: self.shape_filled,
                 })
             }
             StudioTool::Crop => {
@@ -1388,6 +1830,7 @@ impl StudioView {
                     h,
                     color: [52, 211, 153, 240],
                     thickness: 2.0,
+                    filled: false,
                 })
             }
             StudioTool::Spotlight => {
@@ -1399,6 +1842,15 @@ impl StudioView {
                     y: min_y,
                     w,
                     h,
+                })
+            }
+            StudioTool::Magnify => {
+                let r = w.hypot(h).max(20.0);
+                Some(Annotation::Magnify {
+                    cx: drag.start_x,
+                    cy: drag.start_y,
+                    radius: r,
+                    zoom: 2.0,
                 })
             }
             StudioTool::Blur => {
@@ -1414,7 +1866,33 @@ impl StudioView {
                     label: None,
                 })
             }
-            StudioTool::Text => {
+            StudioTool::Pixelate => {
+                if w < 6.0 || h < 6.0 {
+                    return None;
+                }
+                Some(Annotation::Pixelate {
+                    x: min_x,
+                    y: min_y,
+                    w,
+                    h,
+                    block_size: (12.0 * self.stroke_scale()).round() as u32,
+                })
+            }
+            StudioTool::SmartErase => {
+                if w < 4.0 || h < 4.0 {
+                    return None;
+                }
+                let fill_color =
+                    crate::annotate::sample_perimeter_color(&self.full_source, min_x, min_y, w, h);
+                Some(Annotation::SmartErase {
+                    x: min_x,
+                    y: min_y,
+                    w,
+                    h,
+                    fill_color,
+                })
+            }
+            StudioTool::Text | StudioTool::Callout => {
                 if w < 8.0 || h < 8.0 {
                     return None;
                 }
@@ -1425,6 +1903,7 @@ impl StudioView {
                     h,
                     color: [56, 189, 248, 220],
                     thickness: 2.0,
+                    filled: false,
                 })
             }
             StudioTool::Select | StudioTool::Step | StudioTool::Pen | StudioTool::Highlight => None,
@@ -1439,7 +1918,9 @@ impl StudioView {
             let base = match self.history.items().get(sel_idx) {
                 Some(Annotation::Arrow { .. }) => Some(4.5 * mult * scale),
                 Some(Annotation::Line { .. }) => Some(4.0 * mult * scale),
-                Some(Annotation::Rect { .. }) => Some(3.5 * mult * scale),
+                Some(Annotation::Rect { .. }) | Some(Annotation::Ellipse { .. }) => {
+                    Some(3.5 * mult * scale)
+                }
                 Some(Annotation::Pen { .. }) => Some(3.8 * mult * scale),
                 Some(Annotation::Highlight { .. }) => Some(16.0 * mult * scale),
                 _ => None,
@@ -1492,7 +1973,7 @@ impl StudioView {
         self.rebuild_preview(Some(window));
     }
 
-    fn run_auto_blur_secrets(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn run_auto_redact_secrets(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match ocr::recognize_image(&self.full_source) {
             Ok(out) => {
                 let secrets = ocr::detect_secret_boxes(&out.words);
@@ -1500,19 +1981,60 @@ impl StudioView {
                     self.toast = Some("No emails, tokens, IPs, or user paths detected".into());
                 } else {
                     let count = secrets.len();
-                    let anns = secrets
-                        .into_iter()
-                        .map(|m| Annotation::Blur {
-                            x: m.x,
-                            y: m.y,
-                            w: m.w,
-                            h: m.h,
-                            block_size: 12,
-                            label: Some(m.kind.to_owned()),
-                        })
-                        .collect();
+                    let (anns, msg) = match self.tool {
+                        StudioTool::Pixelate => {
+                            let bs = (12.0 * self.stroke_scale()).round() as u32;
+                            let anns = secrets
+                                .into_iter()
+                                .map(|m| Annotation::Pixelate {
+                                    x: m.x,
+                                    y: m.y,
+                                    w: m.w,
+                                    h: m.h,
+                                    block_size: bs,
+                                })
+                                .collect();
+                            (anns, format!("Auto-pixelated {count} secret(s)"))
+                        }
+                        StudioTool::SmartErase => {
+                            let anns = secrets
+                                .into_iter()
+                                .map(|m| {
+                                    let fill_color = crate::annotate::sample_perimeter_color(
+                                        &self.full_source,
+                                        m.x,
+                                        m.y,
+                                        m.w,
+                                        m.h,
+                                    );
+                                    Annotation::SmartErase {
+                                        x: m.x,
+                                        y: m.y,
+                                        w: m.w,
+                                        h: m.h,
+                                        fill_color,
+                                    }
+                                })
+                                .collect();
+                            (anns, format!("Auto-erased {count} secret(s)"))
+                        }
+                        _ => {
+                            let anns = secrets
+                                .into_iter()
+                                .map(|m| Annotation::Blur {
+                                    x: m.x,
+                                    y: m.y,
+                                    w: m.w,
+                                    h: m.h,
+                                    block_size: 12,
+                                    label: Some(m.kind.to_owned()),
+                                })
+                                .collect();
+                            (anns, format!("Auto-blurred {count} secret(s)"))
+                        }
+                    };
                     self.history.push_many(anns);
-                    self.toast = Some(format!("Auto-blurred {count} secret(s)"));
+                    self.toast = Some(msg);
                     self.rebuild_preview(Some(window));
                 }
             }
@@ -1542,18 +2064,209 @@ impl StudioView {
     fn commit_pending_text(&mut self, window: Option<&mut Window>) {
         if let Some(pending) = self.pending_text.take() {
             if !pending.buffer.trim().is_empty() {
-                self.history.push(Annotation::Text {
-                    x: pending.x,
-                    y: pending.y,
-                    text: pending.buffer,
-                    color: self.active_color,
-                    scale: pending.scale,
-                    max_width: pending.max_width,
-                });
+                let ann = if pending.is_callout {
+                    Annotation::Callout {
+                        x: pending.x,
+                        y: pending.y,
+                        w: pending.callout_w,
+                        h: pending.callout_h,
+                        text: pending.buffer,
+                        color: self.active_color,
+                        scale: pending.scale,
+                    }
+                } else {
+                    Annotation::Text {
+                        x: pending.x,
+                        y: pending.y,
+                        text: pending.buffer,
+                        color: self.active_color,
+                        scale: pending.scale,
+                        max_width: pending.max_width,
+                    }
+                };
+                self.history.push(ann);
                 self.selected_annotation = self.history.items().len().checked_sub(1);
             }
             self.rebuild_preview(window);
         }
+    }
+
+    fn paste_clipboard_image(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match capture::read_image_from_clipboard() {
+            Ok(img) => {
+                let sw = self.full_source.width().max(1) as f32;
+                let sh = self.full_source.height().max(1) as f32;
+                let iw = img.width().max(1) as f32;
+                let ih = img.height().max(1) as f32;
+                let fit = ((sw * 0.45) / iw).min((sh * 0.45) / ih).min(1.0);
+                let w = (iw * fit).max(24.0);
+                let h = (ih * fit).max(24.0);
+                let x = (sw - w) * 0.5;
+                let y = (sh - h) * 0.5;
+                self.history.push(Annotation::ImageStamp {
+                    x,
+                    y,
+                    w,
+                    h,
+                    image: img,
+                    crisp: false,
+                });
+                self.tool = StudioTool::Select;
+                self.selected_annotation = self.history.items().len().checked_sub(1);
+                self.toast = Some("Pasted image — drag to move, corners to resize".into());
+                self.rebuild_preview(Some(window));
+            }
+            Err(err) => {
+                self.toast = Some(format!("Paste failed: {err}"));
+            }
+        }
+        cx.notify();
+    }
+
+    fn qr_selection_range(&self) -> Option<(usize, usize)> {
+        let len = self.qr_input_buf.len();
+        let cur = self.qr_cursor.min(len);
+        let anc = self.qr_sel_anchor?.min(len);
+        if anc == cur {
+            None
+        } else {
+            Some((anc.min(cur), anc.max(cur)))
+        }
+    }
+
+    fn qr_delete_selection(&mut self) -> bool {
+        if let Some((start, end)) = self.qr_selection_range() {
+            self.qr_input_buf.replace_range(start..end, "");
+            self.qr_cursor = start;
+            self.qr_sel_anchor = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn qr_insert_str(&mut self, s: &str) {
+        self.qr_delete_selection();
+        let avail = 200usize.saturating_sub(self.qr_input_buf.len());
+        if avail == 0 {
+            return;
+        }
+        let mut clipped = String::new();
+        for ch in s.chars() {
+            if clipped.len() + ch.len_utf8() > avail {
+                break;
+            }
+            clipped.push(ch);
+        }
+        let pos = self.qr_cursor.min(self.qr_input_buf.len());
+        self.qr_input_buf.insert_str(pos, &clipped);
+        self.qr_cursor = pos + clipped.len();
+        self.qr_sel_anchor = None;
+    }
+
+    fn qr_index_for_mouse_x(&self, mouse_x: Pixels, window: &Window) -> usize {
+        if self.qr_input_buf.is_empty() {
+            return 0;
+        }
+        let Some(bounds) = self.qr_input_bounds.get() else {
+            return self.qr_input_buf.len();
+        };
+        let rel_x = (f32::from(mouse_x) - f32::from(bounds.origin.x) + self.qr_scroll_x.get())
+            .max(0.0);
+        let run = gpui::TextRun {
+            len: self.qr_input_buf.len(),
+            font: window.text_style().font(),
+            color: self.palette.text_primary.into(),
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        let shaped = window.text_system().shape_line(
+            self.qr_input_buf.clone().into(),
+            px(12.0),
+            &[run],
+            None,
+        );
+        shaped.closest_index_for_x(px(rel_x)).min(self.qr_input_buf.len())
+    }
+
+    fn stamp_qr_on_canvas(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let txt = self.qr_input_buf.trim().to_owned();
+        if txt.is_empty() {
+            self.toast = Some("Enter text or URL for QR code".into());
+            cx.notify();
+            return;
+        }
+        match crate::qr::render_qr_rgba(&txt, 6, 2, [15, 23, 42, 255], [255, 255, 255, 255]) {
+            Ok(qr_img) => {
+                let sw = self.full_source.width().max(1) as f32;
+                let sh = self.full_source.height().max(1) as f32;
+                let target = (sw.min(sh) * 0.34).clamp(96.0, 260.0);
+                let x = (sw - target) * 0.5;
+                let y = (sh - target) * 0.5;
+                self.history.push(Annotation::ImageStamp {
+                    x,
+                    y,
+                    w: target,
+                    h: target,
+                    image: qr_img,
+                    crisp: true,
+                });
+                self.qr_open = false;
+                self.qr_input_active = false;
+                self.tool = StudioTool::Select;
+                self.selected_annotation = self.history.items().len().checked_sub(1);
+                self.toast = Some("QR code stamped — drag to move, corners to resize".into());
+                self.rebuild_preview(Some(window));
+            }
+            Err(err) => {
+                self.toast = Some(format!("QR failed: {err}"));
+            }
+        }
+        cx.notify();
+    }
+
+    fn copy_qr_to_clipboard(&mut self, cx: &mut Context<Self>) {
+        let txt = self.qr_input_buf.trim().to_owned();
+        if txt.is_empty() {
+            self.toast = Some("Enter text or URL for QR code".into());
+            cx.notify();
+            return;
+        }
+        match crate::qr::render_qr_rgba(&txt, 8, 2, [15, 23, 42, 255], [255, 255, 255, 255])
+            .and_then(|img| copy_image_to_clipboard(&img))
+        {
+            Ok(()) => {
+                self.qr_open = false;
+                self.qr_input_active = false;
+                self.toast = Some("QR code copied to clipboard".into());
+            }
+            Err(err) => self.toast = Some(format!("QR copy failed: {err}")),
+        }
+        cx.notify();
+    }
+
+    fn pin_qr_window(&mut self, cx: &mut Context<Self>) {
+        let txt = self.qr_input_buf.trim().to_owned();
+        if txt.is_empty() {
+            self.toast = Some("Enter text or URL for QR code".into());
+            cx.notify();
+            return;
+        }
+        match crate::qr::render_qr_rgba(&txt, 8, 2, [15, 23, 42, 255], [255, 255, 255, 255]) {
+            Ok(img) => {
+                let cfg = self.config.clone();
+                self.qr_open = false;
+                self.qr_input_active = false;
+                App::defer(cx, move |cx| {
+                    let _ = PinWindow::open(img, None, cfg, cx);
+                });
+            }
+            Err(err) => {
+                self.toast = Some(format!("QR pin failed: {err}"));
+            }
+        }
+        cx.notify();
     }
 
     fn adjust_text_scale(&mut self, delta: i32, window: &mut Window) {
@@ -1667,10 +2380,112 @@ impl StudioView {
         });
     }
 
+    fn push_recent_color(&mut self, rgba: [u8; 4]) {
+        self.recent_colors.retain(|c| *c != rgba);
+        self.recent_colors.insert(0, rgba);
+        self.recent_colors.truncate(6);
+    }
+
+    fn sync_wheel_from_rgba(&mut self, rgba: [u8; 4], mut window: Option<&mut Window>) {
+        let (h, s, v) = rgb_to_hsv(rgba[0], rgba[1], rgba[2]);
+        self.color_wheel_hue = h;
+        self.color_wheel_sat = s;
+        self.color_wheel_val = v;
+        self.hex_input_buf = format!("#{:02X}{:02X}{:02X}", rgba[0], rgba[1], rgba[2]);
+        let wheel_v = v.max(0.08);
+        let old_wheel = std::mem::replace(
+            &mut self.color_wheel_image,
+            build_color_wheel_image(COLOR_WHEEL_SIZE, wheel_v),
+        );
+        let old_bar = std::mem::replace(
+            &mut self.brightness_bar_image,
+            build_brightness_bar_image(COLOR_WHEEL_SIZE, 14, h, s),
+        );
+        if let Some(ref mut w) = window {
+            if old_wheel.frame_count() > 0 {
+                let _ = w.drop_image(old_wheel);
+            }
+            if old_bar.frame_count() > 0 {
+                let _ = w.drop_image(old_bar);
+            }
+        }
+    }
+
+    fn apply_active_color(&mut self, rgba: [u8; 4], window: &mut Window) {
+        self.active_color = rgba;
+        self.hex_input_buf = format!("#{:02X}{:02X}{:02X}", rgba[0], rgba[1], rgba[2]);
+        self.push_recent_color(rgba);
+        let mut changed = self.pending_text.is_some();
+        if let Some(sel_idx) = self.selected_annotation {
+            if self.history.items().get(sel_idx).is_some() {
+                self.history.save_undo_snapshot();
+                if let Some(ann) = self.history.get_mut(sel_idx) {
+                    if ann.set_color(rgba) {
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if changed {
+            self.rebuild_preview(Some(window));
+        }
+    }
+
+    fn pick_wheel_color_at(&mut self, pos: Point<Pixels>, window: &mut Window) {
+        let Some(bounds) = self.color_wheel_bounds.get() else {
+            return;
+        };
+        let bw = f32::from(bounds.size.width).max(1.0);
+        let bh = f32::from(bounds.size.height).max(1.0);
+        let cx = f32::from(bounds.origin.x) + bw * 0.5;
+        let cy = f32::from(bounds.origin.y) + bh * 0.5;
+        let r = bw.min(bh) * 0.5;
+        let dx = f32::from(pos.x) - cx;
+        let dy = f32::from(pos.y) - cy;
+        let dist = (dx * dx + dy * dy).sqrt();
+        let sat = (dist / r).clamp(0.0, 1.0);
+        let hue = dy.atan2(dx).to_degrees().rem_euclid(360.0);
+        self.color_wheel_hue = hue;
+        self.color_wheel_sat = sat;
+        let old_bar = std::mem::replace(
+            &mut self.brightness_bar_image,
+            build_brightness_bar_image(COLOR_WHEEL_SIZE, 14, hue, sat),
+        );
+        if old_bar.frame_count() > 0 {
+            let _ = window.drop_image(old_bar);
+        }
+        let rgb = hsv_to_rgb(hue, sat, self.color_wheel_val);
+        self.apply_active_color([rgb[0], rgb[1], rgb[2], 255], window);
+    }
+
+    fn pick_brightness_at(&mut self, pos: Point<Pixels>, window: &mut Window) {
+        let Some(bounds) = self.brightness_bar_bounds.get() else {
+            return;
+        };
+        let bw = f32::from(bounds.size.width).max(1.0);
+        let val = ((f32::from(pos.x) - f32::from(bounds.origin.x)) / bw).clamp(0.0, 1.0);
+        self.color_wheel_val = val;
+        let old_wheel = std::mem::replace(
+            &mut self.color_wheel_image,
+            build_color_wheel_image(COLOR_WHEEL_SIZE, val.max(0.08)),
+        );
+        if old_wheel.frame_count() > 0 {
+            let _ = window.drop_image(old_wheel);
+        }
+        let rgb = hsv_to_rgb(self.color_wheel_hue, self.color_wheel_sat, val);
+        self.apply_active_color([rgb[0], rgb[1], rgb[2], 255], window);
+    }
+
     fn close_studio(&self, window: &mut Window) {
         win_window::release_mouse_capture();
         if self.preview_image.frame_count() > 0 {
             let _ = window.drop_image(self.preview_image.clone());
+        }
+        if self.color_wheel_image.frame_count() > 0 {
+            let _ = window.drop_image(self.color_wheel_image.clone());
+        }
+        if self.brightness_bar_image.frame_count() > 0 {
+            let _ = window.drop_image(self.brightness_bar_image.clone());
         }
         if let Ok(raw) = HasWindowHandle::window_handle(window) {
             if let RawWindowHandle::Win32(win32) = raw.as_raw() {
@@ -1693,7 +2508,37 @@ impl StudioView {
         cx: &mut Context<Self>,
     ) {
         window.focus(&self.focus_handle);
+        if self.color_picker_open {
+            self.color_picker_open = false;
+            self.hex_input_active = false;
+            self.color_wheel_dragging = false;
+            self.brightness_dragging = false;
+        }
+        if self.qr_open {
+            self.qr_open = false;
+            self.qr_input_active = false;
+            self.qr_selecting = false;
+        }
+        if event.button == MouseButton::Middle || (event.button == MouseButton::Left && self.space_held) {
+            self.pan_drag = Some((f32::from(event.position.x), f32::from(event.position.y)));
+            cx.notify();
+            return;
+        }
         if event.button != MouseButton::Left {
+            return;
+        }
+        if self.eyedropper_active {
+            if let Some((sx, sy)) = self.window_pos_to_source(event.position, window) {
+                let px_x = (sx.round() as u32).min(self.full_source.width().saturating_sub(1));
+                let px_y = (sy.round() as u32).min(self.full_source.height().saturating_sub(1));
+                let p = self.full_source.get_pixel(px_x, px_y).0;
+                let rgba = [p[0], p[1], p[2], 255];
+                self.apply_active_color(rgba, window);
+                self.sync_wheel_from_rgba(rgba, Some(window));
+                self.eyedropper_active = false;
+                self.toast = Some(format!("Picked #{:02X}{:02X}{:02X}", p[0], p[1], p[2]));
+                cx.notify();
+            }
             return;
         }
         if let Ok(raw) = HasWindowHandle::window_handle(window) {
@@ -1777,6 +2622,9 @@ impl StudioView {
                                 buffer: text,
                                 scale,
                                 max_width,
+                                is_callout: false,
+                                callout_w: 0.0,
+                                callout_h: 0.0,
                             });
                             self.rebuild_preview(Some(window));
                             cx.notify();
@@ -1807,8 +2655,13 @@ impl StudioView {
             StudioTool::Arrow
             | StudioTool::Line
             | StudioTool::Rect
+            | StudioTool::Ellipse
+            | StudioTool::Callout
             | StudioTool::Spotlight
+            | StudioTool::Magnify
             | StudioTool::Blur
+            | StudioTool::Pixelate
+            | StudioTool::SmartErase
             | StudioTool::Crop => {
                 self.selected_annotation = None;
                 self.drag_shape = Some(DragShape {
@@ -1874,6 +2727,38 @@ impl StudioView {
                                 return;
                             }
                         }
+                        Some(ann) if ann.is_box_resizable() => {
+                            let (bx, by, bw, bh) = ann.bounding_box();
+                            let handle_tol = 18.0 * self.stroke_scale();
+                            let is_magnify = matches!(ann, Annotation::Magnify { .. });
+                            let corners = [
+                                (bx, by, bx + bw, by + bh),
+                                (bx + bw, by, bx, by + bh),
+                                (bx, by + bh, bx + bw, by),
+                                (bx + bw, by + bh, bx, by),
+                            ];
+                            let best = corners
+                                .into_iter()
+                                .map(|(hx, hy, ax, ay)| {
+                                    (((sx - hx).powi(2) + (sy - hy).powi(2)).sqrt(), ax, ay)
+                                })
+                                .filter(|(d, _, _)| *d <= handle_tol)
+                                .min_by(|a, b| a.0.total_cmp(&b.0));
+                            if let Some((_, anchor_x, anchor_y)) = best {
+                                self.resize_box_drag = Some(ResizeBoxDrag {
+                                    index: sel_idx,
+                                    anchor_x,
+                                    anchor_y,
+                                    is_magnify,
+                                    snapshot_saved: false,
+                                });
+                                self.toast = Some(
+                                    "Dragging corner — hold Shift to lock square".into(),
+                                );
+                                cx.notify();
+                                return;
+                            }
+                        }
                         _ => {}
                     }
                 }
@@ -1911,9 +2796,44 @@ impl StudioView {
                                 buffer: text,
                                 scale,
                                 max_width,
+                                is_callout: false,
+                                callout_w: 0.0,
+                                callout_h: 0.0,
                             });
                             self.toast = Some(
                                 "Editing text — Enter to place, Esc to cancel".into(),
+                            );
+                            self.rebuild_preview(Some(window));
+                            cx.notify();
+                            return;
+                        }
+                        if let Some(Annotation::Callout {
+                            x,
+                            y,
+                            w,
+                            h,
+                            text,
+                            color,
+                            scale,
+                        }) = self.history.items().get(idx).cloned()
+                        {
+                            self.history.remove(idx);
+                            self.selected_annotation = None;
+                            self.move_drag = None;
+                            self.active_color = color;
+                            self.text_scale = scale;
+                            self.pending_text = Some(PendingText {
+                                x,
+                                y,
+                                buffer: text,
+                                scale,
+                                max_width: Some((w - 20.0).max(40.0)),
+                                is_callout: true,
+                                callout_w: w,
+                                callout_h: h,
+                            });
+                            self.toast = Some(
+                                "Editing callout — Enter to place, Esc to cancel".into(),
                             );
                             self.rebuild_preview(Some(window));
                             cx.notify();
@@ -1925,6 +2845,7 @@ impl StudioView {
                 self.selected_annotation = hit;
                 self.resize_text_drag = None;
                 self.endpoint_drag = None;
+                self.resize_box_drag = None;
                 if let Some(idx) = hit {
                     if let Some(Annotation::Text {
                         scale, max_width, ..
@@ -1942,6 +2863,16 @@ impl StudioView {
                     ) {
                         self.toast = Some(
                             "Selected — drag body to move, drag endpoint handle to aim".into(),
+                        );
+                    } else if self
+                        .history
+                        .items()
+                        .get(idx)
+                        .is_some_and(Annotation::is_box_resizable)
+                    {
+                        self.toast = Some(
+                            "Selected — drag to move, drag corners to resize, Delete to remove"
+                                .into(),
                         );
                     } else {
                         self.toast = Some("Selected — drag to move, Delete to remove".into());
@@ -1968,6 +2899,20 @@ impl StudioView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some((lx, ly)) = self.pan_drag {
+            let nx = f32::from(event.position.x);
+            let ny = f32::from(event.position.y);
+            self.canvas_pan.0 += nx - lx;
+            self.canvas_pan.1 += ny - ly;
+            self.pan_drag = Some((nx, ny));
+            cx.notify();
+            return;
+        }
+        if self.qr_selecting {
+            self.qr_cursor = self.qr_index_for_mouse_x(event.position.x, window);
+            cx.notify();
+            return;
+        }
         if let Some(mut epd) = self.endpoint_drag {
             if let Some((sx, sy)) = self.window_pos_to_source(event.position, window) {
                 if !epd.snapshot_saved {
@@ -1975,8 +2920,74 @@ impl StudioView {
                     epd.snapshot_saved = true;
                 }
                 self.endpoint_drag = Some(epd);
+                let (nx, ny) = if event.modifiers.shift {
+                    let opp = match self.history.items().get(epd.index) {
+                        Some(
+                            Annotation::Arrow { x1, y1, x2, y2, .. }
+                            | Annotation::Line { x1, y1, x2, y2, .. },
+                        ) => {
+                            if epd.which == 0 {
+                                Some((*x2, *y2))
+                            } else {
+                                Some((*x1, *y1))
+                            }
+                        }
+                        _ => None,
+                    };
+                    if let Some((ox, oy)) = opp {
+                        crate::annotate::constrain_drag_point(ox, oy, sx, sy, true)
+                    } else {
+                        (sx, sy)
+                    }
+                } else {
+                    (sx, sy)
+                };
                 if let Some(ann) = self.history.get_mut(epd.index) {
-                    ann.set_endpoint(epd.which, sx, sy);
+                    ann.set_endpoint(epd.which, nx, ny);
+                }
+                self.mark_preview_dirty();
+                cx.notify();
+            }
+            return;
+        }
+
+        if let Some(mut rbd) = self.resize_box_drag {
+            if let Some((sx, sy)) = self.window_pos_to_source(event.position, window) {
+                if !rbd.snapshot_saved {
+                    self.history.save_undo_snapshot();
+                    rbd.snapshot_saved = true;
+                }
+                self.resize_box_drag = Some(rbd);
+                let (tx, ty) = if event.modifiers.shift || rbd.is_magnify {
+                    crate::annotate::constrain_drag_point(rbd.anchor_x, rbd.anchor_y, sx, sy, false)
+                } else {
+                    (sx, sy)
+                };
+                let nx = rbd.anchor_x.min(tx);
+                let ny = rbd.anchor_y.min(ty);
+                let nw = (tx - rbd.anchor_x).abs().max(8.0);
+                let nh = (ty - rbd.anchor_y).abs().max(8.0);
+                let fill_update = if matches!(
+                    self.history.items().get(rbd.index),
+                    Some(Annotation::SmartErase { .. })
+                ) {
+                    Some(crate::annotate::sample_perimeter_color(
+                        &self.full_source,
+                        nx,
+                        ny,
+                        nw,
+                        nh,
+                    ))
+                } else {
+                    None
+                };
+                if let Some(ann) = self.history.get_mut(rbd.index) {
+                    ann.set_rect_bounds(nx, ny, nw, nh);
+                    if let (Some(fc), Annotation::SmartErase { fill_color, .. }) =
+                        (fill_update, ann)
+                    {
+                        *fill_color = fc;
+                    }
                 }
                 self.mark_preview_dirty();
                 cx.notify();
@@ -2058,9 +3069,22 @@ impl StudioView {
             return;
         }
         if let Some((sx, sy)) = self.window_pos_to_source(event.position, window) {
+            let tool = self.tool;
             if let Some(ref mut drag) = self.drag_shape {
-                drag.curr_x = sx;
-                drag.curr_y = sy;
+                let (cx_pos, cy_pos) =
+                    if event.modifiers.shift && !matches!(tool, StudioTool::Magnify | StudioTool::Text) {
+                        crate::annotate::constrain_drag_point(
+                            drag.start_x,
+                            drag.start_y,
+                            sx,
+                            sy,
+                            matches!(tool, StudioTool::Arrow | StudioTool::Line),
+                        )
+                    } else {
+                        (sx, sy)
+                    };
+                drag.curr_x = cx_pos;
+                drag.curr_y = cy_pos;
             }
             self.mark_preview_dirty();
             cx.notify();
@@ -2073,13 +3097,29 @@ impl StudioView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.pan_drag.is_some() && (event.button == MouseButton::Middle || event.button == MouseButton::Left) {
+            self.pan_drag = None;
+            cx.notify();
+            return;
+        }
+        if self.qr_selecting && event.button == MouseButton::Left {
+            self.qr_selecting = false;
+            if self.qr_sel_anchor == Some(self.qr_cursor) {
+                self.qr_sel_anchor = None;
+            }
+            cx.notify();
+            return;
+        }
         if event.button != MouseButton::Left {
             return;
         }
         win_window::release_mouse_capture();
+        self.color_wheel_dragging = false;
+        self.brightness_dragging = false;
         self.move_drag = None;
         self.resize_text_drag = None;
         self.endpoint_drag = None;
+        self.resize_box_drag = None;
 
         if !self.freehand_points.is_empty() {
             if let Some((sx, sy)) = self.window_pos_to_source(event.position, window) {
@@ -2112,8 +3152,21 @@ impl StudioView {
             return;
         };
         if let Some((sx, sy)) = self.window_pos_to_source(event.position, window) {
-            drag.curr_x = sx;
-            drag.curr_y = sy;
+            let (cx_pos, cy_pos) = if event.modifiers.shift
+                && !matches!(self.tool, StudioTool::Magnify | StudioTool::Text)
+            {
+                crate::annotate::constrain_drag_point(
+                    drag.start_x,
+                    drag.start_y,
+                    sx,
+                    sy,
+                    matches!(self.tool, StudioTool::Arrow | StudioTool::Line),
+                )
+            } else {
+                (sx, sy)
+            };
+            drag.curr_x = cx_pos;
+            drag.curr_y = cy_pos;
         }
         if self.tool == StudioTool::Crop {
             let min_x = drag.start_x.min(drag.curr_x);
@@ -2128,18 +3181,30 @@ impl StudioView {
             cx.notify();
             return;
         }
-        if self.tool == StudioTool::Text {
+        if self.tool == StudioTool::Text || self.tool == StudioTool::Callout {
             let min_x = drag.start_x.min(drag.curr_x);
             let min_y = drag.start_y.min(drag.curr_y);
             let w = (drag.curr_x - drag.start_x).abs();
             let h = (drag.curr_y - drag.start_y).abs();
-            let (px, py, scale, max_width) = if w >= 36.0 && h >= 18.0 {
+            let is_callout = self.tool == StudioTool::Callout;
+            let (px, py, scale, max_width, cw, ch) = if is_callout {
+                let cw = if w >= 48.0 { w.clamp(80.0, 560.0) } else { 200.0 };
+                let ch = if h >= 32.0 { h.clamp(48.0, 320.0) } else { 78.0 };
+                (
+                    if w >= 48.0 { min_x } else { drag.start_x },
+                    if h >= 32.0 { min_y } else { drag.start_y },
+                    self.text_scale,
+                    Some((cw - 20.0).max(40.0)),
+                    cw,
+                    ch,
+                )
+            } else if w >= 36.0 && h >= 18.0 {
                 let sc = ((h / 16.0).round().clamp(1.0, 6.0)) as u32;
                 self.text_scale = sc;
                 self.text_box_width = Some(w.clamp(80.0, 900.0));
-                (min_x, min_y, sc, self.text_box_width)
+                (min_x, min_y, sc, self.text_box_width, 0.0, 0.0)
             } else {
-                (drag.start_x, drag.start_y, self.text_scale, self.text_box_width)
+                (drag.start_x, drag.start_y, self.text_scale, self.text_box_width, 0.0, 0.0)
             };
             self.pending_text = Some(PendingText {
                 x: px,
@@ -2147,8 +3212,15 @@ impl StudioView {
                 buffer: String::new(),
                 scale,
                 max_width,
+                is_callout,
+                callout_w: cw,
+                callout_h: ch,
             });
-            self.toast = Some("Type text (adjust Size/Width in sidebar), Enter to place, Esc to cancel".into());
+            self.toast = Some(if is_callout {
+                "Type callout text, Enter to place, Esc to cancel".into()
+            } else {
+                "Type text (adjust Size/Width in sidebar), Enter to place, Esc to cancel".into()
+            });
             self.rebuild_preview(Some(window));
             cx.notify();
             return;
@@ -2168,6 +3240,221 @@ impl StudioView {
     ) {
         let key = event.keystroke.key.as_str();
         let mods = &event.keystroke.modifiers;
+
+        if self.eyedropper_active && key == "escape" {
+            self.eyedropper_active = false;
+            self.toast = None;
+            cx.notify();
+            return;
+        }
+
+        if self.color_picker_open && self.hex_input_active {
+            match key {
+                "escape" => {
+                    self.hex_input_active = false;
+                    cx.notify();
+                    return;
+                }
+                "enter" => {
+                    if let Some(rgba) = parse_color_input(&self.hex_input_buf) {
+                        self.apply_active_color(rgba, window);
+                        self.sync_wheel_from_rgba(rgba, Some(window));
+                    }
+                    self.hex_input_active = false;
+                    cx.notify();
+                    return;
+                }
+                "backspace" => {
+                    self.hex_input_buf.pop();
+                    cx.notify();
+                    return;
+                }
+                "v" if mods.control => {
+                    if let Some(txt) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                        let clipped: String = txt.trim().chars().take(16).collect();
+                        self.hex_input_buf = clipped;
+                        if let Some(rgba) = parse_color_input(&self.hex_input_buf) {
+                            self.apply_active_color(rgba, window);
+                            self.sync_wheel_from_rgba(rgba, Some(window));
+                        }
+                        cx.notify();
+                    }
+                    return;
+                }
+                _ => {
+                    if !mods.control && !mods.alt {
+                        let ch_str = event.keystroke.key_char.as_deref().unwrap_or(key);
+                        if ch_str.len() == 1 {
+                            let c = ch_str.chars().next().unwrap_or('\0');
+                            if (c.is_ascii_hexdigit() || c == '#' || c == ',' || c == ' ')
+                                && self.hex_input_buf.len() < 16
+                            {
+                                self.hex_input_buf.push(c.to_ascii_uppercase());
+                                if self.hex_input_buf.trim_start_matches('#').len() == 6 {
+                                    if let Some(rgba) = parse_color_input(&self.hex_input_buf) {
+                                        self.apply_active_color(rgba, window);
+                                        self.sync_wheel_from_rgba(rgba, Some(window));
+                                    }
+                                }
+                                cx.notify();
+                            }
+                        }
+                    }
+                    return;
+                }
+            }
+        }
+
+        if self.qr_open && self.qr_input_active {
+            match key {
+                "escape" => {
+                    self.qr_open = false;
+                    self.qr_input_active = false;
+                    self.qr_selecting = false;
+                    cx.notify();
+                    return;
+                }
+                "enter" => {
+                    self.stamp_qr_on_canvas(window, cx);
+                    return;
+                }
+                "a" if mods.control => {
+                    self.qr_sel_anchor = Some(0);
+                    self.qr_cursor = self.qr_input_buf.len();
+                    cx.notify();
+                    return;
+                }
+                "c" if mods.control => {
+                    let slice = if let Some((s, e)) = self.qr_selection_range() {
+                        &self.qr_input_buf[s..e]
+                    } else {
+                        self.qr_input_buf.as_str()
+                    };
+                    if !slice.is_empty() {
+                        let _ = copy_text_to_clipboard(slice);
+                    }
+                    return;
+                }
+                "x" if mods.control => {
+                    let slice = if let Some((s, e)) = self.qr_selection_range() {
+                        self.qr_input_buf[s..e].to_owned()
+                    } else {
+                        self.qr_input_buf.clone()
+                    };
+                    if !slice.is_empty() {
+                        let _ = copy_text_to_clipboard(&slice);
+                        if !self.qr_delete_selection() {
+                            self.qr_input_buf.clear();
+                            self.qr_cursor = 0;
+                            self.qr_sel_anchor = None;
+                        }
+                        cx.notify();
+                    }
+                    return;
+                }
+                "v" if mods.control => {
+                    if let Ok(txt) = capture::read_text_from_clipboard() {
+                        self.qr_insert_str(txt.trim());
+                        cx.notify();
+                    }
+                    return;
+                }
+                "left" => {
+                    if mods.shift {
+                        if self.qr_sel_anchor.is_none() {
+                            self.qr_sel_anchor = Some(self.qr_cursor);
+                        }
+                        if let Some((prev_idx, _)) =
+                            self.qr_input_buf[..self.qr_cursor].char_indices().next_back()
+                        {
+                            self.qr_cursor = prev_idx;
+                        }
+                    } else if let Some((s, _)) = self.qr_selection_range() {
+                        self.qr_cursor = s;
+                        self.qr_sel_anchor = None;
+                    } else if let Some((prev_idx, _)) =
+                        self.qr_input_buf[..self.qr_cursor].char_indices().next_back()
+                    {
+                        self.qr_cursor = prev_idx;
+                    }
+                    cx.notify();
+                    return;
+                }
+                "right" => {
+                    if mods.shift {
+                        if self.qr_sel_anchor.is_none() {
+                            self.qr_sel_anchor = Some(self.qr_cursor);
+                        }
+                        if let Some(ch) = self.qr_input_buf[self.qr_cursor..].chars().next() {
+                            self.qr_cursor += ch.len_utf8();
+                        }
+                    } else if let Some((_, e)) = self.qr_selection_range() {
+                        self.qr_cursor = e;
+                        self.qr_sel_anchor = None;
+                    } else if let Some(ch) = self.qr_input_buf[self.qr_cursor..].chars().next() {
+                        self.qr_cursor += ch.len_utf8();
+                    }
+                    cx.notify();
+                    return;
+                }
+                "home" => {
+                    if mods.shift && self.qr_sel_anchor.is_none() {
+                        self.qr_sel_anchor = Some(self.qr_cursor);
+                    } else if !mods.shift {
+                        self.qr_sel_anchor = None;
+                    }
+                    self.qr_cursor = 0;
+                    cx.notify();
+                    return;
+                }
+                "end" => {
+                    if mods.shift && self.qr_sel_anchor.is_none() {
+                        self.qr_sel_anchor = Some(self.qr_cursor);
+                    } else if !mods.shift {
+                        self.qr_sel_anchor = None;
+                    }
+                    self.qr_cursor = self.qr_input_buf.len();
+                    cx.notify();
+                    return;
+                }
+                "backspace" => {
+                    if !self.qr_delete_selection() && self.qr_cursor > 0 {
+                        if let Some((prev_idx, _)) =
+                            self.qr_input_buf[..self.qr_cursor].char_indices().next_back()
+                        {
+                            self.qr_input_buf.replace_range(prev_idx..self.qr_cursor, "");
+                            self.qr_cursor = prev_idx;
+                        }
+                    }
+                    cx.notify();
+                    return;
+                }
+                "delete" => {
+                    if !self.qr_delete_selection() && self.qr_cursor < self.qr_input_buf.len() {
+                        if let Some(ch) = self.qr_input_buf[self.qr_cursor..].chars().next() {
+                            let next_idx = self.qr_cursor + ch.len_utf8();
+                            self.qr_input_buf.replace_range(self.qr_cursor..next_idx, "");
+                        }
+                    }
+                    cx.notify();
+                    return;
+                }
+                "space" if !mods.control && !mods.alt => {
+                    self.qr_insert_str(" ");
+                    cx.notify();
+                    return;
+                }
+                _ => {
+                    if !mods.control && !mods.alt {
+                        if let Some(ref ch) = event.keystroke.key_char {
+                            self.qr_insert_str(ch);
+                            cx.notify();
+                        }
+                    }
+                    return;
+                }
+            }
+        }
 
         if self.pending_text.is_some() {
             match key {
@@ -2211,6 +3498,9 @@ impl StudioView {
             if self.history.undo() {
                 self.selected_annotation = None;
                 self.move_drag = None;
+                self.endpoint_drag = None;
+                self.resize_text_drag = None;
+                self.resize_box_drag = None;
                 self.rebuild_preview(Some(window));
                 cx.notify();
             }
@@ -2220,6 +3510,9 @@ impl StudioView {
             if self.history.redo() {
                 self.selected_annotation = None;
                 self.move_drag = None;
+                self.endpoint_drag = None;
+                self.resize_text_drag = None;
+                self.resize_box_drag = None;
                 self.rebuild_preview(Some(window));
                 cx.notify();
             }
@@ -2228,12 +3521,24 @@ impl StudioView {
         if key == "delete" || key == "backspace" {
             if let Some(idx) = self.selected_annotation.take() {
                 self.move_drag = None;
+                self.endpoint_drag = None;
+                self.resize_text_drag = None;
+                self.resize_box_drag = None;
                 if self.history.remove(idx) {
                     self.toast = None;
                     self.rebuild_preview(Some(window));
                     cx.notify();
                 }
             }
+            return;
+        }
+        if key == "space" && !mods.control && !mods.alt {
+            self.space_held = true;
+            cx.notify();
+            return;
+        }
+        if mods.control && key == "v" {
+            self.paste_clipboard_image(window, cx);
             return;
         }
         if mods.control && key == "c" {
@@ -2244,8 +3549,55 @@ impl StudioView {
             self.export_save(window, cx);
             return;
         }
-        if key == "escape" || (mods.control && key == "w") {
+        if key == "escape" && (self.color_picker_open || self.qr_open) {
+            self.color_picker_open = false;
+            self.hex_input_active = false;
+            self.color_wheel_dragging = false;
+            self.brightness_dragging = false;
+            self.qr_open = false;
+            self.qr_input_active = false;
+            cx.notify();
+            return;
+        }
+        if key == "escape" {
+            if self.selected_annotation.is_some()
+                || self.drag_shape.is_some()
+                || !self.freehand_points.is_empty()
+            {
+                self.selected_annotation = None;
+                self.drag_shape = None;
+                self.freehand_points.clear();
+                self.move_drag = None;
+                self.endpoint_drag = None;
+                self.resize_text_drag = None;
+                self.resize_box_drag = None;
+                self.toast = None;
+                self.rebuild_preview(Some(window));
+                cx.notify();
+            } else if self.tool != StudioTool::Select {
+                self.tool = StudioTool::Select;
+                self.toast = None;
+                cx.notify();
+            }
+            return;
+        }
+        if mods.control && key == "w" {
             self.close_studio(window);
+        }
+    }
+
+    fn on_key_up(
+        &mut self,
+        event: &gpui::KeyUpEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if event.keystroke.key.as_str() == "space" {
+            self.space_held = false;
+            if self.pan_drag.is_some() {
+                self.pan_drag = None;
+            }
+            cx.notify();
         }
     }
 }
@@ -2255,36 +3607,78 @@ impl Render for StudioView {
         if self.preview_dirty {
             self.rebuild_preview(Some(window));
         }
-        let tools = [
-            (StudioTool::Select, "Select"),
-            (StudioTool::Arrow, "Arrow"),
-            (StudioTool::Line, "Line"),
-            (StudioTool::Rect, "Rect"),
-            (StudioTool::Pen, "Pen"),
-            (StudioTool::Highlight, "Highlight"),
-            (StudioTool::Text, "Text"),
-            (StudioTool::Step, "Step"),
-            (StudioTool::Spotlight, "Spotlight"),
-            (StudioTool::Blur, "Blur"),
-            (StudioTool::Crop, "Crop"),
+        let rail_groups: [(&'static str, &'static str, StudioTool, bool); 8] = [
+            ("↖", "Select", StudioTool::Select, self.tool == StudioTool::Select),
+            ("↗", "Arrow", StudioTool::Arrow, self.tool == StudioTool::Arrow),
+            (
+                "▭",
+                "Shape",
+                StudioTool::Rect,
+                matches!(
+                    self.tool,
+                    StudioTool::Rect | StudioTool::Ellipse | StudioTool::Line
+                ),
+            ),
+            (
+                "✎",
+                "Draw",
+                StudioTool::Pen,
+                matches!(self.tool, StudioTool::Pen | StudioTool::Highlight),
+            ),
+            (
+                "T",
+                "Text",
+                StudioTool::Text,
+                matches!(
+                    self.tool,
+                    StudioTool::Text | StudioTool::Callout | StudioTool::Step
+                ),
+            ),
+            (
+                "▒",
+                "Redact",
+                StudioTool::Blur,
+                matches!(
+                    self.tool,
+                    StudioTool::Blur | StudioTool::Pixelate | StudioTool::SmartErase
+                ),
+            ),
+            (
+                "◎",
+                "Focus",
+                StudioTool::Spotlight,
+                matches!(self.tool, StudioTool::Spotlight | StudioTool::Magnify),
+            ),
+            ("✂", "Crop", StudioTool::Crop, self.tool == StudioTool::Crop),
         ];
+
+        let sub_modes: &'static [(&'static str, StudioTool)] = match self.tool {
+            StudioTool::Rect | StudioTool::Ellipse | StudioTool::Line => &[
+                ("Rect", StudioTool::Rect),
+                ("Ellipse", StudioTool::Ellipse),
+                ("Line", StudioTool::Line),
+            ],
+            StudioTool::Pen | StudioTool::Highlight => {
+                &[("Pen", StudioTool::Pen), ("Highlight", StudioTool::Highlight)]
+            }
+            StudioTool::Text | StudioTool::Callout | StudioTool::Step => &[
+                ("Text", StudioTool::Text),
+                ("Callout", StudioTool::Callout),
+                ("Step ①", StudioTool::Step),
+            ],
+            StudioTool::Blur | StudioTool::Pixelate | StudioTool::SmartErase => &[
+                ("Blur", StudioTool::Blur),
+                ("Pixelate", StudioTool::Pixelate),
+                ("Smart Erase", StudioTool::SmartErase),
+            ],
+            StudioTool::Spotlight | StudioTool::Magnify => &[
+                ("Spotlight", StudioTool::Spotlight),
+                ("Magnify 2×", StudioTool::Magnify),
+            ],
+            _ => &[],
+        };
 
         let strokes = [StrokePreset::Thin, StrokePreset::Medium, StrokePreset::Thick];
-
-        let swatches: [(&'static str, [u8; 4], u32); 12] = [
-            ("swatch-red", [248, 113, 113, 255], 0xF87171),
-            ("swatch-orange", [251, 146, 60, 255], 0xFB923C),
-            ("swatch-amber", [251, 191, 36, 255], 0xFBBF24),
-            ("swatch-yellow", [253, 224, 71, 255], 0xFDE047),
-            ("swatch-green", [52, 211, 153, 255], 0x34D399),
-            ("swatch-cyan", [34, 211, 238, 255], 0x22D3EE),
-            ("swatch-blue", [96, 165, 250, 255], 0x60A5FA),
-            ("swatch-indigo", [129, 140, 248, 255], 0x818CF8),
-            ("swatch-purple", [192, 132, 252, 255], 0xC084FC),
-            ("swatch-pink", [244, 114, 182, 255], 0xF472B6),
-            ("swatch-white", [248, 250, 252, 255], 0xF8FAFC),
-            ("swatch-black", [15, 23, 42, 255], 0x0F172A),
-        ];
 
         let gradients = [
             GradientPreset::CarbonDark,
@@ -2329,238 +3723,664 @@ impl Render for StudioView {
                 .child(label)
         };
 
-        let toolbar = div()
-            .h(px(TOOLBAR_H))
-            .w_full()
-            .px_3()
-            .py_1p5()
+        let show_color = !matches!(
+            self.tool,
+            StudioTool::Crop
+                | StudioTool::Blur
+                | StudioTool::Pixelate
+                | StudioTool::SmartErase
+                | StudioTool::Spotlight
+                | StudioTool::Magnify
+        );
+        let show_stroke = matches!(
+            self.tool,
+            StudioTool::Arrow
+                | StudioTool::Line
+                | StudioTool::Rect
+                | StudioTool::Ellipse
+                | StudioTool::Pen
+                | StudioTool::Highlight
+                | StudioTool::Step
+        );
+        let show_text = self.tool == StudioTool::Text
+            || self.pending_text.is_some()
+            || matches!(
+                self.selected_annotation
+                    .and_then(|i| self.history.items().get(i)),
+                Some(Annotation::Text { .. } | Annotation::Callout { .. })
+            );
+        let show_fill = matches!(self.tool, StudioTool::Rect | StudioTool::Ellipse)
+            || matches!(
+                self.selected_annotation
+                    .and_then(|i| self.history.items().get(i)),
+                Some(Annotation::Rect { .. } | Annotation::Ellipse { .. })
+            );
+        let show_redact = matches!(
+            self.tool,
+            StudioTool::Blur | StudioTool::Pixelate | StudioTool::SmartErase
+        );
+        let dims_readout = format!("{} × {}", self.full_source.width(), self.full_source.height());
+        let active_tool_name = match self.tool {
+            StudioTool::Select => "Select",
+            StudioTool::Arrow => "Arrow",
+            StudioTool::Line => "Line",
+            StudioTool::Rect => "Rectangle",
+            StudioTool::Ellipse => "Ellipse",
+            StudioTool::Pen => "Pen",
+            StudioTool::Highlight => "Highlight",
+            StudioTool::Text => "Text",
+            StudioTool::Callout => "Callout",
+            StudioTool::Step => "Step Badge",
+            StudioTool::Spotlight => "Spotlight",
+            StudioTool::Magnify => "Magnify 2×",
+            StudioTool::Blur => "Blur",
+            StudioTool::Pixelate => "Pixelate",
+            StudioTool::SmartErase => "Smart Erase",
+            StudioTool::Crop => "Crop",
+        };
+        let tool_badge_label = self
+            .hovered_tool
+            .map(|(_, l)| l)
+            .unwrap_or(active_tool_name);
+
+        let ghost_btn = |id: SharedString, label: SharedString, active: bool| {
+            div()
+                .id(id)
+                .px_2()
+                .py_1()
+                .rounded(px(8.0))
+                .bg(if active {
+                    self.palette.accent
+                } else {
+                    gpui::rgba(0x00000000).into()
+                })
+                .hover(|s| {
+                    if active {
+                        s.bg(self.palette.accent_hover)
+                    } else {
+                        s.bg(self.palette.surface_elevated)
+                    }
+                })
+                .text_xs()
+                .text_color(if active {
+                    gpui::black()
+                } else {
+                    self.palette.text_primary
+                })
+                .cursor_pointer()
+                .child(label)
+        };
+
+        let divider = || {
+            div()
+                .w(px(1.0))
+                .h(px(16.0))
+                .mx_0p5()
+                .bg(self.palette.border)
+        };
+
+        let top_left_pill = div()
+            .id("studio-top-left-pill")
+            .absolute()
+            .top(px(14.0))
+            .left(px(14.0))
+            .px_2()
+            .py_1()
+            .rounded(px(12.0))
             .bg(self.palette.surface)
-            .border_b_1()
+            .border_1()
+            .border_color(self.palette.border)
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_1()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                ghost_btn("btn-undo".into(), "Undo".into(), false)
+                    .opacity(if self.history.can_undo() { 1.0 } else { 0.4 })
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        if this.history.undo() {
+                            this.selected_annotation = None;
+                            this.move_drag = None;
+                            this.endpoint_drag = None;
+                            this.resize_text_drag = None;
+                            this.resize_box_drag = None;
+                            this.rebuild_preview(Some(window));
+                            cx.notify();
+                        }
+                    })),
+            )
+            .child(
+                ghost_btn("btn-redo".into(), "Redo".into(), false)
+                    .opacity(if self.history.can_redo() { 1.0 } else { 0.4 })
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        if this.history.redo() {
+                            this.selected_annotation = None;
+                            this.move_drag = None;
+                            this.endpoint_drag = None;
+                            this.resize_text_drag = None;
+                            this.resize_box_drag = None;
+                            this.rebuild_preview(Some(window));
+                            cx.notify();
+                        }
+                    })),
+            )
+            .child(divider())
+            .child(
+                ghost_btn("btn-autoblur".into(), "Auto-Redact".into(), false).on_click(
+                    cx.listener(|this, _, window, cx| {
+                        this.run_auto_redact_secrets(window, cx);
+                    }),
+                ),
+            )
+            .child(
+                ghost_btn("btn-ocr-copy".into(), "Pull Text".into(), false).on_click(
+                    cx.listener(|this, _, _, cx| {
+                        this.run_ocr_copy(cx);
+                    }),
+                ),
+            )
+            .child(
+                ghost_btn("btn-studio-qr".into(), "QR".into(), self.qr_open).on_click(
+                    cx.listener(|this, _, _, cx| {
+                        this.qr_open = !this.qr_open;
+                        this.color_picker_open = false;
+                        this.qr_input_active = this.qr_open;
+                        if this.qr_open && this.qr_input_buf.is_empty() {
+                            if let Ok(txt) = capture::read_text_from_clipboard() {
+                                this.qr_input_buf = txt.trim().chars().take(200).collect();
+                                this.qr_cursor = this.qr_input_buf.len();
+                                this.qr_sel_anchor = Some(0);
+                            }
+                        } else if this.qr_open {
+                            this.qr_cursor = this.qr_cursor.min(this.qr_input_buf.len());
+                        }
+                        cx.notify();
+                    }),
+                ),
+            );
+
+        let top_right_pill = div()
+            .id("studio-top-right-pill")
+            .absolute()
+            .top(px(14.0))
+            .right(px(14.0))
+            .px_2()
+            .py_1()
+            .rounded(px(12.0))
+            .bg(self.palette.surface)
+            .border_1()
+            .border_color(self.palette.border)
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_1()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                ghost_btn(
+                    "btn-toggle-sidebar".into(),
+                    "Beautify".into(),
+                    !self.sidebar_collapsed,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.sidebar_collapsed = !this.sidebar_collapsed;
+                    cx.notify();
+                })),
+            )
+            .child(divider())
+            .child(
+                ghost_btn("btn-studio-pin".into(), "Pin".into(), false).on_click(
+                    cx.listener(|this, _, window, cx| {
+                        this.export_pin(window, cx);
+                    }),
+                ),
+            )
+            .child(
+                ghost_btn(
+                    "btn-studio-fmt".into(),
+                    SharedString::from(self.export_format.label()),
+                    false,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.export_format = match this.export_format {
+                        ExportImageFormat::Png => ExportImageFormat::Jpg,
+                        ExportImageFormat::Jpg => ExportImageFormat::WebP,
+                        ExportImageFormat::WebP => ExportImageFormat::Png,
+                    };
+                    cx.notify();
+                })),
+            )
+            .child(
+                ghost_btn("btn-studio-save".into(), "Save".into(), false).on_click(
+                    cx.listener(|this, _, window, cx| {
+                        this.export_save(window, cx);
+                    }),
+                ),
+            )
+            .child(
+                ghost_btn("btn-studio-copy".into(), "Copy".into(), true).on_click(
+                    cx.listener(|this, _, window, cx| {
+                        this.export_copy(window, cx);
+                    }),
+                ),
+            );
+
+        let left_tool_rail = div()
+            .id("studio-tool-rail")
+            .absolute()
+            .left(px(14.0))
+            .top(px(68.0))
+            .w(px(44.0))
+            .py_1p5()
+            .px_1()
+            .rounded(px(12.0))
+            .bg(self.palette.surface)
+            .border_1()
             .border_color(self.palette.border)
             .flex()
             .flex_col()
-            .justify_between()
+            .items_center()
             .gap_1()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .children(rail_groups.into_iter().enumerate().map(|(idx, (icon, label, default_tool, active))| {
+                div()
+                    .id(SharedString::from(format!("tool-{label}")))
+                    .w(px(34.0))
+                    .h(px(32.0))
+                    .rounded(px(8.0))
+                    .bg(if active {
+                        self.palette.accent
+                    } else {
+                        gpui::rgba(0x00000000).into()
+                    })
+                    .hover(|s| {
+                        if active {
+                            s.bg(self.palette.accent_hover)
+                        } else {
+                            s.bg(self.palette.surface_elevated)
+                        }
+                    })
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                        if *hovered {
+                            this.hovered_tool = Some((idx, label));
+                        } else if this.hovered_tool == Some((idx, label)) {
+                            this.hovered_tool = None;
+                        }
+                        cx.notify();
+                    }))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.commit_pending_text(Some(window));
+                        if !active {
+                            this.tool = default_tool;
+                        }
+                        this.freehand_points.clear();
+                        this.endpoint_drag = None;
+                        this.resize_text_drag = None;
+                        this.resize_box_drag = None;
+                        if this.tool != StudioTool::Select {
+                            this.selected_annotation = None;
+                            this.move_drag = None;
+                            this.toast = None;
+                            this.rebuild_preview(Some(window));
+                        }
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(if active {
+                                gpui::black()
+                            } else {
+                                self.palette.text_primary
+                            })
+                            .child(icon),
+                    )
+            }));
+
+        let bottom_center_pill = div()
+            .absolute()
+            .bottom(px(14.0))
+            .left(px(72.0))
+            .right(px(136.0))
+            .flex()
+            .justify_center()
             .child(
                 div()
-                    .w_full()
+                    .id("studio-bottom-pill")
+                    .px_2p5()
+                    .py_1()
+                    .rounded(px(12.0))
+                    .bg(self.palette.surface)
+                    .border_1()
+                    .border_color(self.palette.border)
                     .flex()
                     .flex_row()
                     .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap_1()
-                            .children(tools.into_iter().map(|(tool, label)| {
-                                chip(
-                                    SharedString::from(format!("tool-{label}")),
-                                    SharedString::from(label),
-                                    self.tool == tool,
-                                )
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.commit_pending_text(Some(window));
-                                    this.tool = tool;
-                                    this.freehand_points.clear();
-                                    this.endpoint_drag = None;
-                                    this.resize_text_drag = None;
-                                    if tool != StudioTool::Select {
-                                        this.selected_annotation = None;
-                                        this.move_drag = None;
-                                        this.toast = None;
-                                        this.rebuild_preview(Some(window));
+                    .gap_1p5()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .when(sub_modes.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .text_xs()
+                                .text_color(self.palette.text_muted)
+                                .child(tool_badge_label),
+                        )
+                    })
+                    .when(!sub_modes.is_empty(), |d| {
+                        d.children(sub_modes.iter().map(|&(sub_label, sub_tool)| {
+                            ghost_btn(
+                                SharedString::from(format!("subtool-{sub_label}")),
+                                SharedString::from(sub_label),
+                                self.tool == sub_tool,
+                            )
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.commit_pending_text(Some(window));
+                                this.tool = sub_tool;
+                                this.freehand_points.clear();
+                                this.endpoint_drag = None;
+                                this.resize_text_drag = None;
+                                this.resize_box_drag = None;
+                                this.selected_annotation = None;
+                                this.move_drag = None;
+                                this.toast = None;
+                                this.rebuild_preview(Some(window));
+                                cx.notify();
+                            }))
+                        }))
+                    })
+                    .when(show_color, |d| {
+                        let [cr, cg, cb, _] = self.active_color;
+                        let active_hex = ((cr as u32) << 16) | ((cg as u32) << 8) | (cb as u32);
+                        let hex_label = format!("#{cr:02X}{cg:02X}{cb:02X}");
+                        d.child(divider())
+                            .child(
+                                div()
+                                    .id("btn-color-picker")
+                                    .px_2()
+                                    .py_0p5()
+                                    .rounded(px(8.0))
+                                    .bg(self.palette.surface_elevated)
+                                    .border_1()
+                                    .border_color(if self.color_picker_open {
+                                        self.palette.accent
+                                    } else {
+                                        self.palette.border
+                                    })
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.color_picker_open = !this.color_picker_open;
+                                        this.hex_input_active = false;
+                                        this.color_wheel_dragging = false;
+                                        this.brightness_dragging = false;
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        div()
+                                            .w(px(13.0))
+                                            .h(px(13.0))
+                                            .rounded(px(999.0))
+                                            .bg(rgb(active_hex))
+                                            .border_1()
+                                            .border_color(gpui::white()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(self.palette.text_primary)
+                                            .child(SharedString::from(hex_label)),
+                                    ),
+                            )
+                            .child(
+                                ghost_btn(
+                                    "btn-studio-eyedropper".into(),
+                                    if self.eyedropper_active {
+                                        "Picking..."
+                                    } else {
+                                        "Pick"
                                     }
-                                    cx.notify();
-                                }))
-                            })),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap_1p5()
-                            .child(
-                                chip("btn-autoblur".into(), "Auto-Blur Secrets".into(), false)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.run_auto_blur_secrets(window, cx);
-                                    })),
-                            )
-                            .child(
-                                chip("btn-ocr-copy".into(), "Pull Text".into(), false).on_click(
-                                    cx.listener(|this, _, _, cx| {
-                                        this.run_ocr_copy(cx);
-                                    }),
-                                ),
-                            )
-                            .child(
-                                chip("btn-undo".into(), "Undo".into(), false)
-                                    .opacity(if self.history.can_undo() { 1.0 } else { 0.45 })
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        if this.history.undo() {
-                                            this.selected_annotation = None;
-                                            this.move_drag = None;
-                                            this.endpoint_drag = None;
-                                            this.resize_text_drag = None;
-                                            this.rebuild_preview(Some(window));
-                                            cx.notify();
-                                        }
-                                    })),
-                            )
-                            .child(
-                                chip("btn-redo".into(), "Redo".into(), false)
-                                    .opacity(if self.history.can_redo() { 1.0 } else { 0.45 })
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        if this.history.redo() {
-                                            this.selected_annotation = None;
-                                            this.move_drag = None;
-                                            this.endpoint_drag = None;
-                                            this.resize_text_drag = None;
-                                            this.rebuild_preview(Some(window));
-                                            cx.notify();
-                                        }
-                                    })),
-                            )
-                            .child(
-                                chip("btn-studio-pin".into(), "Pin".into(), false).on_click(
-                                    cx.listener(|this, _, window, cx| {
-                                        this.export_pin(window, cx);
-                                    }),
-                                ),
-                            )
-                            .child(
-                                chip(
-                                    "btn-studio-fmt".into(),
-                                    SharedString::from(self.export_format.label()),
-                                    false,
+                                    .into(),
+                                    self.eyedropper_active,
                                 )
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    this.export_format = match this.export_format {
-                                        ExportImageFormat::Png => ExportImageFormat::Jpg,
-                                        ExportImageFormat::Jpg => ExportImageFormat::WebP,
-                                        ExportImageFormat::WebP => ExportImageFormat::Png,
+                                    this.eyedropper_active = !this.eyedropper_active;
+                                    this.color_picker_open = false;
+                                    this.toast = if this.eyedropper_active {
+                                        Some("Click image to sample color (Esc to cancel)".into())
+                                    } else {
+                                        None
                                     };
                                     cx.notify();
                                 })),
                             )
-                            .child(
-                                chip("btn-studio-save".into(), "Save".into(), false).on_click(
-                                    cx.listener(|this, _, window, cx| {
-                                        this.export_save(window, cx);
-                                    }),
-                                ),
+                    })
+                    .when(show_stroke, |d| {
+                        d.child(divider()).children(strokes.into_iter().map(|preset| {
+                            let short = match preset {
+                                StrokePreset::Thin => "S",
+                                StrokePreset::Medium => "M",
+                                StrokePreset::Thick => "L",
+                            };
+                            ghost_btn(
+                                SharedString::from(format!("stroke-{}", preset.label())),
+                                SharedString::from(short),
+                                self.stroke_preset == preset,
                             )
-                            .child(
-                                chip("btn-studio-copy".into(), "Copy".into(), true).on_click(
-                                    cx.listener(|this, _, window, cx| {
-                                        this.export_copy(window, cx);
-                                    }),
-                                ),
-                            ),
-                    ),
-            )
-            .child(
-                div()
-                    .w_full()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap_1p5()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(self.palette.text_muted)
-                                    .child("Color"),
-                            )
-                            .children(swatches.into_iter().map(|(id, rgba, hex_col)| {
-                                let selected = self.active_color == rgba;
-                                div()
-                                    .id(id)
-                                    .w(px(14.0))
-                                    .h(px(14.0))
-                                    .rounded(px(999.0))
-                                    .bg(rgb(hex_col))
-                                    .border_2()
-                                    .border_color(if selected {
-                                        gpui::white()
-                                    } else {
-                                        self.palette.border
-                                    })
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.active_color = rgba;
-                                        let mut changed = this.pending_text.is_some();
-                                        if let Some(sel_idx) = this.selected_annotation {
-                                            if this.history.items().get(sel_idx).is_some() {
-                                                this.history.save_undo_snapshot();
-                                                if let Some(ann) = this.history.get_mut(sel_idx) {
-                                                    if ann.set_color(rgba) {
-                                                        changed = true;
-                                                    }
-                                                }
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.apply_stroke_preset(preset, window);
+                                cx.notify();
+                            }))
+                        }))
+                    })
+                    .when(show_fill, |d| {
+                        let sel_filled = self
+                            .selected_annotation
+                            .and_then(|i| self.history.items().get(i))
+                            .and_then(|ann| match ann {
+                                Annotation::Rect { filled, .. }
+                                | Annotation::Ellipse { filled, .. } => Some(*filled),
+                                _ => None,
+                            })
+                            .unwrap_or(self.shape_filled);
+                        d.child(divider()).child(
+                            ghost_btn("btn-shape-fill".into(), "Fill".into(), sel_filled).on_click(
+                                cx.listener(|this, _, window, cx| {
+                                    let next = !this.shape_filled;
+                                    this.shape_filled = next;
+                                    if let Some(sel_idx) = this.selected_annotation {
+                                        if matches!(
+                                            this.history.items().get(sel_idx),
+                                            Some(
+                                                Annotation::Rect { .. }
+                                                    | Annotation::Ellipse { .. }
+                                            )
+                                        ) {
+                                            this.history.save_undo_snapshot();
+                                            if let Some(ann) = this.history.get_mut(sel_idx) {
+                                                ann.set_filled(next);
                                             }
-                                        }
-                                        if changed {
                                             this.rebuild_preview(Some(window));
                                         }
-                                        cx.notify();
-                                    }))
-                            }))
-                            .child(div().w(px(10.0)))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(self.palette.text_muted)
-                                    .child("Stroke"),
-                            )
-                            .children(strokes.into_iter().map(|preset| {
-                                chip(
-                                    SharedString::from(format!("stroke-{}", preset.label())),
-                                    SharedString::from(preset.label()),
-                                    self.stroke_preset == preset,
-                                )
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.apply_stroke_preset(preset, window);
-                                    cx.notify();
-                                }))
-                            })),
-                    )
-                    .when(self.is_cropped, |d| {
-                        d.child(
-                            chip("btn-reset-crop".into(), "Reset Crop".into(), false).on_click(
-                                cx.listener(|this, _, window, cx| {
-                                    this.reset_crop(window);
+                                    }
                                     cx.notify();
                                 }),
                             ),
                         )
-                    }),
+                    })
+                    .when(show_text, |d| {
+                        let w_label = match self.text_box_width {
+                            Some(w) => format!("{}px", w.round() as i32),
+                            None => "Auto".to_owned(),
+                        };
+                        d.child(divider())
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(self.palette.text_muted)
+                                    .child("Size"),
+                            )
+                            .child(
+                                ghost_btn("txt-scale-dec".into(), "-".into(), false).on_click(
+                                    cx.listener(|this, _, window, cx| {
+                                        this.adjust_text_scale(-1, window);
+                                        cx.notify();
+                                    }),
+                                ),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(self.palette.text_primary)
+                                    .child(SharedString::from(format!("{}x", self.text_scale))),
+                            )
+                            .child(
+                                ghost_btn("txt-scale-inc".into(), "+".into(), false).on_click(
+                                    cx.listener(|this, _, window, cx| {
+                                        this.adjust_text_scale(1, window);
+                                        cx.notify();
+                                    }),
+                                ),
+                            )
+                            .child(divider())
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(self.palette.text_muted)
+                                    .child("W"),
+                            )
+                            .child(
+                                ghost_btn("txt-w-dec".into(), "-40".into(), false).on_click(
+                                    cx.listener(|this, _, window, cx| {
+                                        let base = this.text_box_width.unwrap_or(280.0);
+                                        this.adjust_text_width(Some(base - 40.0), window);
+                                        cx.notify();
+                                    }),
+                                ),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(self.palette.text_primary)
+                                    .child(SharedString::from(w_label)),
+                            )
+                            .child(
+                                ghost_btn("txt-w-inc".into(), "+40".into(), false).on_click(
+                                    cx.listener(|this, _, window, cx| {
+                                        let base = this.text_box_width.unwrap_or(240.0);
+                                        this.adjust_text_width(Some(base + 40.0), window);
+                                        cx.notify();
+                                    }),
+                                ),
+                            )
+                            .child(
+                                ghost_btn(
+                                    "txt-w-auto".into(),
+                                    "Auto".into(),
+                                    self.text_box_width.is_none(),
+                                )
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.adjust_text_width(None, window);
+                                    cx.notify();
+                                })),
+                            )
+                    })
+                    .when(show_redact, |d| {
+                        d.child(divider()).child(
+                            ghost_btn("btn-bar-autoredact".into(), "Auto-Redact".into(), false)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.run_auto_redact_secrets(window, cx);
+                                })),
+                        )
+                    })
+                    .when(self.is_cropped, |d| {
+                        d.child(divider()).child(
+                            ghost_btn("btn-reset-crop".into(), "Reset Crop".into(), false)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.reset_crop(window);
+                                    cx.notify();
+                                })),
+                        )
+                    })
+                    .child(divider())
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(if self.toast.is_some() {
+                                self.palette.accent
+                            } else {
+                                self.palette.text_muted
+                            })
+                            .child(SharedString::from(self.toast.clone().unwrap_or(dims_readout))),
+                    ),
             );
 
-        let canvas_cursor = match self.tool {
-            StudioTool::Select => CursorStyle::Arrow,
-            StudioTool::Text => CursorStyle::IBeam,
-            _ => CursorStyle::Crosshair,
+        let zoom_pct = (self.canvas_zoom * 100.0).round() as i32;
+        let bottom_right_zoom_pill = div()
+            .id("studio-zoom-pill")
+            .absolute()
+            .bottom(px(14.0))
+            .right(px(14.0))
+            .px_1p5()
+            .py_1()
+            .rounded(px(12.0))
+            .bg(self.palette.surface)
+            .border_1()
+            .border_color(self.palette.border)
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_0p5()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                ghost_btn("zoom-out".into(), "-".into(), false).on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.canvas_zoom = (this.canvas_zoom / 1.15).clamp(0.5, 4.0);
+                        cx.notify();
+                    },
+                )),
+            )
+            .child(
+                ghost_btn("zoom-reset".into(), SharedString::from(format!("{zoom_pct}%")), false)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.canvas_zoom = 1.0;
+                        this.canvas_pan = (0.0, 0.0);
+                        cx.notify();
+                    })),
+            )
+            .child(
+                ghost_btn("zoom-in".into(), "+".into(), false).on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.canvas_zoom = (this.canvas_zoom * 1.15).clamp(0.5, 4.0);
+                        cx.notify();
+                    },
+                )),
+            );
+
+        let canvas_cursor = if self.eyedropper_active {
+            CursorStyle::Crosshair
+        } else {
+            match self.tool {
+                StudioTool::Select => CursorStyle::Arrow,
+                StudioTool::Text => CursorStyle::IBeam,
+                _ => CursorStyle::Crosshair,
+            }
         };
 
         let img_bounds_cell = self.canvas_img_bounds.clone();
         let preview_prepaint = self.preview_image.clone();
         let preview_paint = self.preview_image.clone();
+        let canvas_zoom = self.canvas_zoom;
+        let canvas_pan = self.canvas_pan;
         let center_canvas = div()
             .id("studio-canvas")
-            .flex_1()
-            .min_w_0()
-            .min_h_0()
-            .h_full()
+            .size_full()
             .overflow_hidden()
             .p(px(CANVAS_PAD))
             .bg(rgb(0x0B0D12))
@@ -2569,19 +4389,60 @@ impl Render for StudioView {
             .justify_center()
             .relative()
             .cursor(canvas_cursor)
+            .on_scroll_wheel(cx.listener(Self::on_canvas_scroll))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_canvas_mouse_down))
+            .on_mouse_down(MouseButton::Middle, cx.listener(Self::on_canvas_mouse_down))
             .child(
                 canvas(
                     move |bounds, _, _| {
                         let rendered_bounds = if preview_prepaint.frame_count() > 0 {
-                            ObjectFit::Contain.get_bounds(bounds, preview_prepaint.size(0))
+                            let base = ObjectFit::Contain.get_bounds(bounds, preview_prepaint.size(0));
+                            if (canvas_zoom - 1.0).abs() < 0.005
+                                && canvas_pan.0.abs() < 0.5
+                                && canvas_pan.1.abs() < 0.5
+                            {
+                                base
+                            } else {
+                                let w = f32::from(base.size.width) * canvas_zoom;
+                                let h = f32::from(base.size.height) * canvas_zoom;
+                                let cx = f32::from(base.origin.x)
+                                    + f32::from(base.size.width) * 0.5
+                                    + canvas_pan.0;
+                                let cy = f32::from(base.origin.y)
+                                    + f32::from(base.size.height) * 0.5
+                                    + canvas_pan.1;
+                                Bounds::new(
+                                    Point::new(px(cx - w * 0.5), px(cy - h * 0.5)),
+                                    size(px(w), px(h)),
+                                )
+                            }
                         } else {
                             bounds
                         };
                         img_bounds_cell.set(Some(rendered_bounds));
                         rendered_bounds
                     },
-                    move |_bounds, rendered_bounds, window, _| {
+                    move |bounds, rendered_bounds, window, _| {
+                        // Subtle Figma-style dot grid across the full-bleed canvas
+                        let step = 24.0f32;
+                        let dot_color = gpui::rgba(0xFFFFFF14);
+                        let x0 = f32::from(bounds.origin.x) + 12.0;
+                        let y0 = f32::from(bounds.origin.y) + 12.0;
+                        let x1 = f32::from(bounds.origin.x) + f32::from(bounds.size.width);
+                        let y1 = f32::from(bounds.origin.y) + f32::from(bounds.size.height);
+                        let mut gy = y0;
+                        while gy < y1 {
+                            let mut gx = x0;
+                            while gx < x1 {
+                                let dot = Bounds::new(
+                                    Point::new(px(gx), px(gy)),
+                                    size(px(1.5), px(1.5)),
+                                );
+                                window.paint_quad(gpui::fill(dot, dot_color));
+                                gx += step;
+                            }
+                            gy += step;
+                        }
                         if preview_paint.frame_count() > 0 {
                             let _ = window.paint_image(
                                 rendered_bounds,
@@ -2594,23 +4455,7 @@ impl Render for StudioView {
                     },
                 )
                 .size_full(),
-            )
-            .when_some(self.toast.clone(), |d, msg| {
-                d.child(
-                    div()
-                        .absolute()
-                        .bottom(px(14.0))
-                        .px_3()
-                        .py_1()
-                        .rounded(px(999.0))
-                        .bg(self.palette.surface)
-                        .border_1()
-                        .border_color(self.palette.border)
-                        .text_xs()
-                        .text_color(self.palette.text_primary)
-                        .child(SharedString::from(msg)),
-                )
-            });
+            );
 
         let stepper_row = |id_prefix: &'static str, label: &'static str, value_text: String| {
             (
@@ -2647,16 +4492,21 @@ impl Render for StudioView {
 
         let sidebar = div()
             .id("studio-sidebar")
+            .absolute()
+            .top(px(64.0))
+            .right(px(14.0))
+            .bottom(px(64.0))
             .w(px(SIDEBAR_W))
-            .h_full()
             .p_3()
+            .rounded(px(12.0))
             .bg(self.palette.surface)
-            .border_l_1()
+            .border_1()
             .border_color(self.palette.border)
             .flex()
             .flex_col()
             .gap_3()
             .overflow_y_scroll()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             // Beautify toggle
             .child(
                 div()
@@ -2683,8 +4533,49 @@ impl Render for StudioView {
                         })),
                     ),
             )
-            // One-click Style Presets (built-in + user-saved)
+            // Sidebar tabs (Frame | Style)
             .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap_1()
+                    .child(
+                        chip(
+                            "tab-frame".into(),
+                            "Frame".into(),
+                            self.sidebar_tab == SidebarTab::Frame,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.sidebar_tab = SidebarTab::Frame;
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        chip(
+                            "tab-style".into(),
+                            "Style".into(),
+                            self.sidebar_tab == SidebarTab::Style,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.sidebar_tab = SidebarTab::Style;
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        chip(
+                            "tab-layers".into(),
+                            SharedString::from(format!("Layers ({})", self.history.items().len())),
+                            self.sidebar_tab == SidebarTab::Layers,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.sidebar_tab = SidebarTab::Layers;
+                            cx.notify();
+                        })),
+                    ),
+            )
+            // One-click Style Presets + Background + Aspect Ratio (Frame tab)
+            .when(self.sidebar_tab == SidebarTab::Frame, |d| {
+                d.child(
                 div()
                     .flex()
                     .flex_col()
@@ -2939,8 +4830,10 @@ impl Render for StudioView {
                             })),
                     ),
             )
-            // Padding stepper
-            .child(
+            })
+            // Padding, Corner Radius, Shadow & Window Frame (Style tab)
+            .when(self.sidebar_tab == SidebarTab::Style, |d| {
+                d.child(
                 div()
                     .flex()
                     .flex_col()
@@ -3090,115 +4983,14 @@ impl Render for StudioView {
                         })),
                     ),
             )
-            // Adjustable Text Box controls
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1p5()
-                    .pt_2()
-                    .border_t_1()
-                    .border_color(self.palette.border)
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .text_xs()
-                            .text_color(self.palette.text_muted)
-                            .child("Text Box Size")
-                            .child(
-                                div()
-                                    .text_color(self.palette.text_primary)
-                                    .child(SharedString::from(format!("{}x", self.text_scale))),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .gap_1()
-                            .child(
-                                chip("txt-scale-dec".into(), "Smaller".into(), false).on_click(
-                                    cx.listener(|this, _, window, cx| {
-                                        this.adjust_text_scale(-1, window);
-                                        cx.notify();
-                                    }),
-                                ),
-                            )
-                            .child(
-                                chip("txt-scale-inc".into(), "Larger".into(), false).on_click(
-                                    cx.listener(|this, _, window, cx| {
-                                        this.adjust_text_scale(1, window);
-                                        cx.notify();
-                                    }),
-                                ),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .text_xs()
-                            .text_color(self.palette.text_muted)
-                            .child("Box Width")
-                            .child(
-                                div()
-                                    .text_color(self.palette.text_primary)
-                                    .child(SharedString::from(match self.text_box_width {
-                                        Some(w) => format!("{} px", w.round() as i32),
-                                        None => "Auto".to_owned(),
-                                    })),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .gap_1()
-                            .child(
-                                chip("txt-w-dec".into(), "- 40".into(), false).on_click(
-                                    cx.listener(|this, _, window, cx| {
-                                        let base = this.text_box_width.unwrap_or(280.0);
-                                        this.adjust_text_width(Some(base - 40.0), window);
-                                        cx.notify();
-                                    }),
-                                ),
-                            )
-                            .child(
-                                chip("txt-w-inc".into(), "+ 40".into(), false).on_click(
-                                    cx.listener(|this, _, window, cx| {
-                                        let base = this.text_box_width.unwrap_or(240.0);
-                                        this.adjust_text_width(Some(base + 40.0), window);
-                                        cx.notify();
-                                    }),
-                                ),
-                            )
-                            .child(
-                                chip(
-                                    "txt-w-auto".into(),
-                                    "Auto".into(),
-                                    self.text_box_width.is_none(),
-                                )
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.adjust_text_width(None, window);
-                                    cx.notify();
-                                })),
-                            ),
-                    ),
-            )
-            // Annotations & Auto-Blur Redactions list
-            .child(
+            })
+            // Annotations & Auto-Blur Redactions list (Layers tab)
+            .when(self.sidebar_tab == SidebarTab::Layers, |d| {
+                d.child(
                 div()
                     .flex()
                     .flex_col()
                     .gap_1()
-                    .pt_2()
-                    .border_t_1()
-                    .border_color(self.palette.border)
                     .child(
                         div()
                             .text_xs()
@@ -3266,34 +5058,554 @@ impl Render for StudioView {
                                     .child("✕"),
                             )
                     })),
-            );
+            )
+            });
 
         let _ = PhysicalRect::new(0, 0, 1, 1);
         let _ = capture::logical_to_physical(1.0, 1.0);
 
+        let wheel_bounds_cell = self.color_wheel_bounds.clone();
+        let wheel_img = self.color_wheel_image.clone();
+        let bar_bounds_cell = self.brightness_bar_bounds.clone();
+        let bar_img = self.brightness_bar_image.clone();
+        let wheel_hue = self.color_wheel_hue;
+        let wheel_sat = self.color_wheel_sat;
+        let wheel_val = self.color_wheel_val;
+        let [ar, ag, ab, _] = self.active_color;
+        let (hsl_h, hsl_s, hsl_l) = rgb_to_hsl(ar, ag, ab);
+        let rgb_readout = format!("rgb({ar}, {ag}, {ab})");
+        let hsl_readout = format!("hsl({hsl_h}, {hsl_s}%, {hsl_l}%)");
+        let hex_display = if self.hex_input_active {
+            format!("{}|", self.hex_input_buf)
+        } else {
+            self.hex_input_buf.clone()
+        };
+
         div()
             .id("lumen-studio-root")
             .track_focus(&self.focus_handle)
+            .relative()
             .size_full()
             .cursor(CursorStyle::Arrow)
-            .bg(self.palette.surface)
-            .flex()
-            .flex_col()
+            .bg(rgb(0x0B0D12))
             .on_mouse_move(cx.listener(Self::on_canvas_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_canvas_mouse_up))
+            .on_mouse_up(MouseButton::Middle, cx.listener(Self::on_canvas_mouse_up))
             .on_key_down(cx.listener(Self::on_key_down))
-            .child(toolbar)
-            .child(
-                div()
-                    .flex_1()
-                    .w_full()
-                    .min_h_0()
-                    .flex()
-                    .flex_row()
-                    .overflow_hidden()
-                    .child(center_canvas)
-                    .child(sidebar),
-            )
+            .on_key_up(cx.listener(Self::on_key_up))
+            .child(center_canvas)
+            .child(top_left_pill)
+            .child(top_right_pill)
+            .child(left_tool_rail)
+            .when_some(self.hovered_tool, |d, (idx, label)| {
+                d.child(
+                    div()
+                        .id("tool-hover-tooltip")
+                        .absolute()
+                        .left(px(64.0))
+                        .top(px(74.0 + idx as f32 * 36.0 + 3.0))
+                        .px_2p5()
+                        .py_1()
+                        .rounded(px(8.0))
+                        .bg(self.palette.surface_elevated)
+                        .border_1()
+                        .border_color(self.palette.border)
+                        .text_xs()
+                        .text_color(self.palette.text_primary)
+                        .child(label),
+                )
+            })
+            .child(bottom_center_pill)
+            .child(bottom_right_zoom_pill)
+            .when(!self.sidebar_collapsed, |d| d.child(sidebar))
+            .when(self.qr_open, |d| {
+                let qr_text = self.qr_input_buf.clone();
+                let qr_cursor = self.qr_cursor.min(qr_text.len());
+                let qr_sel = self.qr_selection_range();
+                let qr_active = self.qr_input_active;
+                let qr_scroll_cell = self.qr_scroll_x.clone();
+                let qr_bounds_cell = self.qr_input_bounds.clone();
+                let qr_text_color = self.palette.text_primary;
+                let qr_muted_color = self.palette.text_muted;
+                let qr_accent_color = self.palette.accent;
+                d.child(
+                    div()
+                        .id("qr-generator-popover")
+                        .absolute()
+                        .top(px(58.0))
+                        .left(px(72.0))
+                        .w(px(284.0))
+                        .p_3()
+                        .rounded(px(12.0))
+                        .bg(self.palette.surface)
+                        .border_1()
+                        .border_color(self.palette.border)
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(self.palette.text_primary)
+                                        .child("QR Code Generator"),
+                                )
+                                .child(
+                                    ghost_btn("qr-paste".into(), "Paste".into(), false).on_click(
+                                        cx.listener(|this, _, _, cx| {
+                                            if let Ok(txt) = capture::read_text_from_clipboard() {
+                                                this.qr_input_active = true;
+                                                this.qr_insert_str(txt.trim());
+                                                cx.notify();
+                                            } else {
+                                                this.toast = Some("Clipboard has no text".into());
+                                                cx.notify();
+                                            }
+                                        }),
+                                    ),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("qr-text-input")
+                                .h(px(28.0))
+                                .px_2()
+                                .rounded(px(8.0))
+                                .bg(self.palette.surface_elevated)
+                                .border_1()
+                                .border_color(if self.qr_input_active {
+                                    self.palette.accent
+                                } else {
+                                    self.palette.border
+                                })
+                                .overflow_hidden()
+                                .cursor(CursorStyle::IBeam)
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                                        cx.stop_propagation();
+                                        this.qr_input_active = true;
+                                        if event.click_count >= 2 {
+                                            this.qr_sel_anchor = Some(0);
+                                            this.qr_cursor = this.qr_input_buf.len();
+                                            this.qr_selecting = false;
+                                        } else {
+                                            let idx = this.qr_index_for_mouse_x(event.position.x, window);
+                                            if event.modifiers.shift {
+                                                if this.qr_sel_anchor.is_none() {
+                                                    this.qr_sel_anchor = Some(this.qr_cursor);
+                                                }
+                                            } else {
+                                                this.qr_sel_anchor = Some(idx);
+                                            }
+                                            this.qr_cursor = idx;
+                                            this.qr_selecting = true;
+                                        }
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(
+                                    canvas(
+                                        move |bounds, _, _| {
+                                            qr_bounds_cell.set(Some(bounds));
+                                            bounds
+                                        },
+                                        move |bounds, _, window, cx| {
+                                            let is_empty = qr_text.is_empty();
+                                            let display_str = if is_empty {
+                                                "Type or paste URL / text...".to_owned()
+                                            } else {
+                                                qr_text.clone()
+                                            };
+                                            let run = gpui::TextRun {
+                                                len: display_str.len(),
+                                                font: window.text_style().font(),
+                                                color: if is_empty {
+                                                    qr_muted_color.into()
+                                                } else {
+                                                    qr_text_color.into()
+                                                },
+                                                background_color: None,
+                                                underline: None,
+                                                strikethrough: None,
+                                            };
+                                            let shaped = window.text_system().shape_line(
+                                                display_str.into(),
+                                                px(12.0),
+                                                &[run],
+                                                None,
+                                            );
+                                            let box_w = f32::from(bounds.size.width).max(1.0);
+                                            let caret_x_abs = if is_empty {
+                                                0.0
+                                            } else {
+                                                f32::from(shaped.x_for_index(qr_cursor))
+                                            };
+                                            let mut scroll_x = qr_scroll_cell.get();
+                                            if caret_x_abs - scroll_x > box_w - 4.0 {
+                                                scroll_x = (caret_x_abs - box_w + 8.0).max(0.0);
+                                            } else if caret_x_abs - scroll_x < 0.0 {
+                                                scroll_x = (caret_x_abs - 8.0).max(0.0);
+                                            }
+                                            qr_scroll_cell.set(scroll_x);
+
+                                            if let Some((s, e)) = qr_sel {
+                                                if !is_empty {
+                                                    let x0 = (f32::from(shaped.x_for_index(s)) - scroll_x)
+                                                        .clamp(0.0, box_w);
+                                                    let x1 = (f32::from(shaped.x_for_index(e)) - scroll_x)
+                                                        .clamp(0.0, box_w);
+                                                    if x1 > x0 {
+                                                        let sel_bounds = Bounds::new(
+                                                            Point::new(
+                                                                bounds.origin.x + px(x0),
+                                                                bounds.origin.y + px(4.0),
+                                                            ),
+                                                            size(px(x1 - x0), bounds.size.height - px(8.0)),
+                                                        );
+                                                        window.paint_quad(gpui::fill(
+                                                            sel_bounds,
+                                                            gpui::rgba(0x38BDF84D),
+                                                        ));
+                                                    }
+                                                }
+                                            }
+
+                                            let origin = Point::new(
+                                                bounds.origin.x - px(scroll_x),
+                                                bounds.origin.y + px(5.0),
+                                            );
+                                            let _ = shaped.paint(origin, px(16.0), window, cx);
+
+                                            if qr_active {
+                                                let cx_rel = (caret_x_abs - scroll_x).clamp(0.0, box_w - 1.5);
+                                                let caret_bounds = Bounds::new(
+                                                    Point::new(
+                                                        bounds.origin.x + px(cx_rel),
+                                                        bounds.origin.y + px(5.0),
+                                                    ),
+                                                    size(px(1.5), bounds.size.height - px(10.0)),
+                                                );
+                                                window.paint_quad(gpui::fill(
+                                                    caret_bounds,
+                                                    qr_accent_color,
+                                                ));
+                                            }
+                                        },
+                                    )
+                                    .size_full(),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_1p5()
+                                .child(
+                                    ghost_btn("qr-stamp".into(), "Stamp".into(), true).on_click(
+                                        cx.listener(|this, _, window, cx| {
+                                            this.stamp_qr_on_canvas(window, cx);
+                                        }),
+                                    ),
+                                )
+                                .child(
+                                    ghost_btn("qr-copy".into(), "Copy QR".into(), false).on_click(
+                                        cx.listener(|this, _, _, cx| {
+                                            this.copy_qr_to_clipboard(cx);
+                                        }),
+                                    ),
+                                )
+                                .child(
+                                    ghost_btn("qr-pin".into(), "Pin QR".into(), false).on_click(
+                                        cx.listener(|this, _, _, cx| {
+                                            this.pin_qr_window(cx);
+                                        }),
+                                    ),
+                                ),
+                        ),
+                )
+            })
+            .when(self.color_picker_open, |d| {
+                d.child(
+                    div()
+                        .id("color-wheel-popover")
+                        .absolute()
+                        .bottom(px(64.0))
+                        .left(px(72.0))
+                        .w(px(208.0))
+                        .p_3()
+                        .rounded(px(10.0))
+                        .bg(self.palette.surface)
+                        .border_1()
+                        .border_color(self.palette.border)
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .gap_2()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_mouse_up(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.color_wheel_dragging = false;
+                                this.brightness_dragging = false;
+                                cx.stop_propagation();
+                            }),
+                        )
+                        .child(
+                            div()
+                                .id("color-wheel-surface")
+                                .w(px(COLOR_WHEEL_SIZE as f32))
+                                .h(px(COLOR_WHEEL_SIZE as f32))
+                                .cursor(CursorStyle::Crosshair)
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                                        cx.stop_propagation();
+                                        this.hex_input_active = false;
+                                        this.color_wheel_dragging = true;
+                                        this.pick_wheel_color_at(event.position, window);
+                                        cx.notify();
+                                    }),
+                                )
+                                .on_mouse_move(cx.listener(
+                                    |this, event: &MouseMoveEvent, window, cx| {
+                                        if this.color_wheel_dragging {
+                                            cx.stop_propagation();
+                                            this.pick_wheel_color_at(event.position, window);
+                                            cx.notify();
+                                        }
+                                    },
+                                ))
+                                .child(
+                                    canvas(
+                                        move |bounds, _, _| {
+                                            wheel_bounds_cell.set(Some(bounds));
+                                            bounds
+                                        },
+                                        move |_bounds, wheel_bounds, window, _| {
+                                            if wheel_img.frame_count() > 0 {
+                                                let _ = window.paint_image(
+                                                    wheel_bounds,
+                                                    Corners::all(px(0.0)),
+                                                    wheel_img,
+                                                    0,
+                                                    false,
+                                                );
+                                            }
+                                            let r = f32::from(wheel_bounds.size.width)
+                                                .min(f32::from(wheel_bounds.size.height))
+                                                * 0.5;
+                                            let rad = wheel_hue.to_radians();
+                                            let ix = f32::from(wheel_bounds.origin.x)
+                                                + f32::from(wheel_bounds.size.width) * 0.5
+                                                + rad.cos() * wheel_sat * r;
+                                            let iy = f32::from(wheel_bounds.origin.y)
+                                                + f32::from(wheel_bounds.size.height) * 0.5
+                                                + rad.sin() * wheel_sat * r;
+                                            let dot = Bounds::new(
+                                                Point::new(px(ix - 4.0), px(iy - 4.0)),
+                                                size(px(8.0), px(8.0)),
+                                            );
+                                            window.paint_quad(gpui::outline(
+                                                dot,
+                                                gpui::white(),
+                                                gpui::BorderStyle::Solid,
+                                            ));
+                                        },
+                                    )
+                                    .size_full(),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("color-brightness-bar")
+                                .w(px(COLOR_WHEEL_SIZE as f32))
+                                .h(px(14.0))
+                                .rounded(px(4.0))
+                                .overflow_hidden()
+                                .border_1()
+                                .border_color(self.palette.border)
+                                .cursor(CursorStyle::PointingHand)
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                                        cx.stop_propagation();
+                                        this.hex_input_active = false;
+                                        this.brightness_dragging = true;
+                                        this.pick_brightness_at(event.position, window);
+                                        cx.notify();
+                                    }),
+                                )
+                                .on_mouse_move(cx.listener(
+                                    |this, event: &MouseMoveEvent, window, cx| {
+                                        if this.brightness_dragging {
+                                            cx.stop_propagation();
+                                            this.pick_brightness_at(event.position, window);
+                                            cx.notify();
+                                        }
+                                    },
+                                ))
+                                .child(
+                                    canvas(
+                                        move |bounds, _, _| {
+                                            bar_bounds_cell.set(Some(bounds));
+                                            bounds
+                                        },
+                                        move |_bounds, bar_bounds, window, _| {
+                                            if bar_img.frame_count() > 0 {
+                                                let _ = window.paint_image(
+                                                    bar_bounds,
+                                                    Corners::all(px(0.0)),
+                                                    bar_img,
+                                                    0,
+                                                    false,
+                                                );
+                                            }
+                                            let tx = f32::from(bar_bounds.origin.x)
+                                                + wheel_val
+                                                    * (f32::from(bar_bounds.size.width) - 4.0)
+                                                        .max(0.0);
+                                            let thumb = Bounds::new(
+                                                Point::new(px(tx), bar_bounds.origin.y),
+                                                size(px(4.0), bar_bounds.size.height),
+                                            );
+                                            window.paint_quad(gpui::fill(thumb, gpui::white()));
+                                        },
+                                    )
+                                    .size_full(),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .id("cw-hex-input")
+                                        .flex_1()
+                                        .px_2()
+                                        .py_1()
+                                        .rounded(px(6.0))
+                                        .bg(self.palette.surface_elevated)
+                                        .border_1()
+                                        .border_color(if self.hex_input_active {
+                                            self.palette.accent
+                                        } else {
+                                            self.palette.border
+                                        })
+                                        .text_xs()
+                                        .text_color(self.palette.text_primary)
+                                        .cursor(CursorStyle::IBeam)
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            window.focus(&this.focus_handle);
+                                            this.hex_input_active = true;
+                                            cx.notify();
+                                        }))
+                                        .child(SharedString::from(hex_display)),
+                                )
+                                .child(
+                                    chip(
+                                        "cw-white".into(),
+                                        "W".into(),
+                                        self.active_color == [248, 250, 252, 255],
+                                    )
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        let rgba = [248, 250, 252, 255];
+                                        this.apply_active_color(rgba, window);
+                                        this.sync_wheel_from_rgba(rgba, Some(window));
+                                        cx.notify();
+                                    })),
+                                )
+                                .child(
+                                    chip(
+                                        "cw-black".into(),
+                                        "B".into(),
+                                        self.active_color == [15, 23, 42, 255],
+                                    )
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        let rgba = [15, 23, 42, 255];
+                                        this.apply_active_color(rgba, window);
+                                        this.sync_wheel_from_rgba(rgba, Some(window));
+                                        cx.notify();
+                                    })),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(
+                                    chip(
+                                        "cw-copy-rgb".into(),
+                                        SharedString::from(rgb_readout.clone()),
+                                        false,
+                                    )
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if copy_text_to_clipboard(&rgb_readout).is_ok() {
+                                            this.toast = Some("Copied RGB".into());
+                                            cx.notify();
+                                        }
+                                    })),
+                                )
+                                .child(
+                                    chip(
+                                        "cw-copy-hsl".into(),
+                                        SharedString::from(hsl_readout.clone()),
+                                        false,
+                                    )
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if copy_text_to_clipboard(&hsl_readout).is_ok() {
+                                            this.toast = Some("Copied HSL".into());
+                                            cx.notify();
+                                        }
+                                    })),
+                                ),
+                        )
+                        .when(!self.recent_colors.is_empty(), |d| {
+                            d.child(
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .children(self.recent_colors.clone().into_iter().enumerate().map(
+                                        |(idx, rgba)| {
+                                            let [rr, rg, rb, _] = rgba;
+                                            let hex_col =
+                                                ((rr as u32) << 16) | ((rg as u32) << 8) | (rb as u32);
+                                            div()
+                                                .id(SharedString::from(format!("cw-recent-{idx}")))
+                                                .w(px(16.0))
+                                                .h(px(16.0))
+                                                .rounded(px(999.0))
+                                                .bg(rgb(hex_col))
+                                                .border_1()
+                                                .border_color(self.palette.border)
+                                                .cursor_pointer()
+                                                .on_click(cx.listener(move |this, _, window, cx| {
+                                                    this.apply_active_color(rgba, window);
+                                                    this.sync_wheel_from_rgba(rgba, Some(window));
+                                                    cx.notify();
+                                                }))
+                                        },
+                                    )),
+                            )
+                        }),
+                )
+            })
     }
 }
 

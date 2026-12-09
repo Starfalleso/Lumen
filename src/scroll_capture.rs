@@ -8,7 +8,7 @@ use gpui::{
     WindowBackgroundAppearance, WindowBounds, WindowDecorations, WindowKind, WindowOptions, div,
     prelude::*, px, size,
 };
-use image::{Rgba, RgbaImage};
+use image::RgbaImage;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_RBUTTON};
@@ -36,7 +36,9 @@ fn region_mean_sad(
     b_y0: u32,
     rows: u32,
 ) -> f32 {
-    let w = a.width().min(b.width());
+    let raw_w = a.width().min(b.width());
+    // Exclude rightmost 18px when wide enough so a moving scrollbar thumb does not skew the score.
+    let w = if raw_w > 80 { raw_w - 18 } else { raw_w };
     if w == 0 || rows == 0 {
         return f32::MAX;
     }
@@ -81,12 +83,12 @@ pub fn stitch_vertical_frames(top: &RgbaImage, bottom: &RgbaImage) -> StitchOutc
 
     // Detect reaching the bottom of the scroll container (unchanged viewport).
     let tail_sad = region_mean_sad(top, th - bh, bottom, 0, bh);
-    if tail_sad < 2.5 {
+    if tail_sad < 1.2 {
         return StitchOutcome::Identical;
     }
 
     let min_overlap = (bh / 8).clamp(12, 48);
-    let max_overlap = ((bh * 88) / 100).max(min_overlap + 1);
+    let max_overlap = bh.saturating_sub(8).max(min_overlap + 1);
     let mut best_overlap = 0u32;
     let mut best_sad = f32::MAX;
 
@@ -111,24 +113,62 @@ pub fn stitch_vertical_frames(top: &RgbaImage, bottom: &RgbaImage) -> StitchOutc
         }
     }
 
+    // Fallback for apps/webpages with a sticky header or footer inside the captured region:
+    // compare only the interior band of the overlap if full-overlap match failed.
+    if best_sad > 26.0 && bh > 160 {
+        let margin_top = (bh / 6).min(72);
+        let margin_bot = (bh / 8).min(56);
+        let min_interior_ov = (margin_top + margin_bot + 24).max(min_overlap);
+        if min_interior_ov < max_overlap {
+            let mut int_best_ov = 0u32;
+            let mut int_best_sad = f32::MAX;
+            let mut ov = min_interior_ov;
+            while ov <= max_overlap {
+                let cmp_rows = ov - margin_top - margin_bot;
+                let sad = region_mean_sad(
+                    top,
+                    th - ov + margin_top,
+                    bottom,
+                    margin_top,
+                    cmp_rows,
+                );
+                if sad < int_best_sad {
+                    int_best_sad = sad;
+                    int_best_ov = ov;
+                }
+                ov += 2;
+            }
+            let r_lo = int_best_ov.saturating_sub(2).max(min_interior_ov);
+            let r_hi = (int_best_ov + 2).min(max_overlap);
+            for cand in r_lo..=r_hi {
+                let cmp_rows = cand - margin_top - margin_bot;
+                let sad = region_mean_sad(top, th - cand + margin_top, bottom, margin_top, cmp_rows);
+                if sad < int_best_sad {
+                    int_best_sad = sad;
+                    int_best_ov = cand;
+                }
+            }
+            if int_best_sad < best_sad {
+                best_sad = int_best_sad;
+                best_overlap = int_best_ov;
+            }
+        }
+    }
+
     let new_rows = bh.saturating_sub(best_overlap);
-    if best_sad > 14.0 || new_rows < 6 {
+    if best_sad > 26.0 || new_rows < 6 {
         return StitchOutcome::NoMatch;
     }
 
-    let mut merged = RgbaImage::new(w, th + new_rows);
-    for y in 0..th {
-        for x in 0..w {
-            merged.put_pixel(x, y, *top.get_pixel(x, y));
-        }
-    }
-    for y in 0..new_rows {
-        let src_y = best_overlap + y;
-        for x in 0..w {
-            let p = bottom.get_pixel(x, src_y).0;
-            merged.put_pixel(x, th + y, Rgba(p));
-        }
-    }
+    let top_bytes = (w as usize) * (th as usize) * 4;
+    let row_bytes = (w as usize) * 4;
+    let bot_offset = (best_overlap as usize) * row_bytes;
+    let new_bytes = (new_rows as usize) * row_bytes;
+    let mut buf = Vec::with_capacity(top_bytes + new_bytes);
+    buf.extend_from_slice(&top.as_raw()[..top_bytes]);
+    buf.extend_from_slice(&bottom.as_raw()[bot_offset..bot_offset + new_bytes]);
+    let merged = RgbaImage::from_raw(w, th + new_rows, buf)
+        .expect("merged scroll capture buffer dimensions");
     StitchOutcome::Stitched(merged)
 }
 
@@ -215,20 +255,37 @@ impl ScrollCaptureSession {
         cx.spawn(async move |cx| {
             let mut stitched = initial;
             let mut frames = 1u32;
-            let mut misses = 0u32;
             let center_x = screen_rect.x + screen_rect.width / 2;
             let center_y = screen_rect.y + screen_rect.height / 2;
 
-            for _ in 0..24 {
+            // Brief settle after overlay closes so the target window receives wheel input cleanly.
+            cx.background_executor()
+                .timer(Duration::from_millis(120))
+                .await;
+
+            // Keep scrolling and stitching until the user stops (Esc / Space / Right-click / HUD).
+            // Safety cap at 500 frames (~32k px) to prevent unbounded memory growth.
+            for _ in 0..500 {
                 if stop_requested.load(Ordering::SeqCst) || cancelled.load(Ordering::SeqCst) {
                     break;
                 }
 
-                // Scroll 3 wheel notches down inside the selected region.
-                capture::send_scroll_wheel_at(center_x, center_y, -360);
-                for _ in 0..6 {
+                // Do not yank the cursor away if the user is hovering the HUD Done/Cancel buttons.
+                let over_hud = capture::cursor_screen_pos().is_some_and(|(cx_pos, cy_pos)| {
+                    cx_pos >= x && cx_pos <= x + w && cy_pos >= y && cy_pos <= y + h
+                });
+                if !over_hud {
+                    // Move cursor first, let Windows route hover/focus, then send 1.5 wheel notches.
+                    capture::send_scroll_wheel_at(center_x, center_y, 0);
                     cx.background_executor()
-                        .timer(Duration::from_millis(62))
+                        .timer(Duration::from_millis(20))
+                        .await;
+                    capture::send_scroll_wheel_at(center_x, center_y, -180);
+                }
+
+                for _ in 0..10 {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(60))
                         .await;
                     if stop_requested.load(Ordering::SeqCst) || cancelled.load(Ordering::SeqCst) {
                         break;
@@ -237,18 +294,6 @@ impl ScrollCaptureSession {
                         stop_requested.store(true, Ordering::SeqCst);
                         break;
                     }
-                    if let Some((cx_pos, cy_pos)) = capture::cursor_screen_pos() {
-                        let over_hud = cx_pos >= x
-                            && cx_pos <= x + w
-                            && cy_pos >= y
-                            && cy_pos <= y + h;
-                        if !over_hud
-                            && ((cx_pos - center_x).abs() > 65 || (cy_pos - center_y).abs() > 65)
-                        {
-                            stop_requested.store(true, Ordering::SeqCst);
-                            break;
-                        }
-                    }
                 }
 
                 if stop_requested.load(Ordering::SeqCst) || cancelled.load(Ordering::SeqCst) {
@@ -256,28 +301,20 @@ impl ScrollCaptureSession {
                 }
 
                 let Ok(next_frame) = capture::capture_screen_rect_rgba(screen_rect) else {
-                    break;
+                    continue;
                 };
 
-                match stitch_vertical_frames(&stitched, &next_frame) {
-                    StitchOutcome::Stitched(merged) => {
-                        stitched = merged;
-                        frames += 1;
-                        misses = 0;
-                        let h_now = stitched.height();
-                        let _ = handle.update(cx, |view, _, cx| {
-                            view.frames = frames;
-                            view.total_height = h_now;
-                            cx.notify();
-                        });
-                    }
-                    StitchOutcome::Identical => break,
-                    StitchOutcome::NoMatch => {
-                        misses += 1;
-                        if misses >= 2 {
-                            break;
-                        }
-                    }
+                if let StitchOutcome::Stitched(merged) =
+                    stitch_vertical_frames(&stitched, &next_frame)
+                {
+                    stitched = merged;
+                    frames += 1;
+                    let h_now = stitched.height();
+                    let _ = handle.update(cx, |view, _, cx| {
+                        view.frames = frames;
+                        view.total_height = h_now;
+                        cx.notify();
+                    });
                 }
             }
 
@@ -422,6 +459,7 @@ impl Render for ScrollHudView {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use image::Rgba;
 
     fn synthetic_document(total_h: u32) -> RgbaImage {
         let w = 120u32;
@@ -457,5 +495,24 @@ mod tests {
         assert_eq!(merged123.get_pixel(45, 255), doc.get_pixel(45, 255));
 
         assert_eq!(stitch_vertical_frames(&merged123, &frame3), StitchOutcome::Identical);
+    }
+
+    #[test]
+    fn stitch_vertical_frames_handles_sticky_header() {
+        let doc = synthetic_document(500);
+        let mut frame1 = image::imageops::crop_imm(&doc, 0, 0, 120, 240).to_image();
+        let mut frame2 = image::imageops::crop_imm(&doc, 0, 80, 120, 240).to_image();
+        // Paint a 32px fixed header at the top of both frames.
+        for frame in [&mut frame1, &mut frame2] {
+            for y in 0..32 {
+                for x in 0..120 {
+                    frame.put_pixel(x, y, Rgba([25, 30, 45, 255]));
+                }
+            }
+        }
+        let StitchOutcome::Stitched(merged) = stitch_vertical_frames(&frame1, &frame2) else {
+            panic!("expected sticky-header frames to stitch");
+        };
+        assert_eq!(merged.height(), 320);
     }
 }

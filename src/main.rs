@@ -11,6 +11,7 @@ mod history;
 mod ocr;
 mod overlay;
 mod pin;
+mod qr;
 mod recorder;
 mod scroll_capture;
 mod settings;

@@ -325,22 +325,7 @@ unsafe extern "system" fn low_level_keyboard_proc(
         let msg = wparam.0 as u32;
 
         if SCROLL_ACTIVE.load(Ordering::Relaxed) {
-            if info.vkCode == VK_ESCAPE.0 as u32 {
-                if msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN {
-                    if let Ok(lock) = scroll_flags().try_lock() {
-                        if let Some(ref cancel) = lock.1 {
-                            cancel.store(true, Ordering::SeqCst);
-                        }
-                        if let Some(ref stop) = lock.0 {
-                            stop.store(true, Ordering::SeqCst);
-                        }
-                    }
-                    return LRESULT(1);
-                }
-                if msg == WM_KEYUP || msg == WM_SYSKEYUP {
-                    return LRESULT(1);
-                }
-            } else if info.vkCode == VK_SPACE.0 as u32 {
+            if info.vkCode == VK_ESCAPE.0 as u32 || info.vkCode == VK_SPACE.0 as u32 {
                 if msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN {
                     if let Ok(lock) = scroll_flags().try_lock() {
                         if let Some(ref stop) = lock.0 {

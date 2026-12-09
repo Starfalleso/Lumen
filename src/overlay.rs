@@ -697,7 +697,7 @@ impl OverlayView {
             }
             CaptureMode::Region | CaptureMode::Window => {
                 self.toast = Some(
-                    "Full screen selected — click Copy / Save / Beautify or press Enter".into(),
+                    "Full screen selected — click Copy / Save / Studio or press Enter".into(),
                 );
                 cx.notify();
             }
@@ -738,7 +738,12 @@ impl OverlayView {
         cx.notify();
     }
 
-    fn copy_eyedropper_hex(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn copy_eyedropper_color(
+        &mut self,
+        as_rgb: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let (lx, ly) = match self.state {
             SelectionState::Hovering {
                 cursor_x, cursor_y, ..
@@ -750,8 +755,13 @@ impl OverlayView {
             } => (current_x, current_y),
             SelectionState::Selected { rect, .. } => (rect.x, rect.y),
         };
-        if let Some(hex) = self.monitor().hex_color(lx, ly) {
-            if copy_text_to_clipboard(&hex).is_ok() {
+        if let Some([r, g, b, _]) = self.monitor().pixel_rgba(lx, ly) {
+            let text = if as_rgb {
+                format!("rgb({r}, {g}, {b})")
+            } else {
+                format_hex_rgb(r, g, b)
+            };
+            if copy_text_to_clipboard(&text).is_ok() {
                 self.close_session(window, cx);
             }
         }
@@ -995,7 +1005,7 @@ impl OverlayView {
         }
 
         if key == "c" && !mods.control && !mods.alt {
-            self.copy_eyedropper_hex(window, cx);
+            self.copy_eyedropper_color(mods.shift, window, cx);
             return;
         }
 
@@ -1151,8 +1161,8 @@ impl OverlayView {
         const GRID: i32 = 11;
         const HALF: i32 = GRID / 2;
         const CELL_PX: f32 = 9.0;
-        const LOUPE_W: f32 = 132.0;
-        const LOUPE_H: f32 = 152.0;
+        const LOUPE_W: f32 = 158.0;
+        const LOUPE_H: f32 = 176.0;
 
         let mon = self.monitor();
         let scale = mon.scale_factor;
@@ -1292,7 +1302,13 @@ impl OverlayView {
                 div()
                     .text_xs()
                     .text_color(self.palette.text_muted)
-                    .child("Press C to copy HEX"),
+                    .child(SharedString::from(format!("rgb({cr}, {cg}, {cb})"))),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(self.palette.text_muted)
+                    .child("C: HEX  •  Shift+C: RGB"),
             )
     }
 
@@ -1311,7 +1327,7 @@ impl OverlayView {
         let sel_w = physical_to_logical(rect.width, scale);
         let sel_h = physical_to_logical(rect.height, scale);
 
-        let bar_w = 460.0f32;
+        let bar_w = 390.0f32;
         let bar_h = 40.0f32;
         let left = (sel_l + sel_w * 0.5 - bar_w * 0.5).clamp(8.0, (total_w - bar_w - 8.0).max(8.0));
         let top = if sel_t + sel_h + 10.0 + bar_h <= total_h {
@@ -1386,16 +1402,9 @@ impl OverlayView {
                 })),
             )
             .child(
-                make_btn("btn-beautify", "Beautify", false).on_click(cx.listener(
+                make_btn("btn-beautify", "Studio", false).on_click(cx.listener(
                     |this, _, window, cx| {
                         this.open_studio(StudioTool::Select, window, cx);
-                    },
-                )),
-            )
-            .child(
-                make_btn("btn-annotate", "Annotate", false).on_click(cx.listener(
-                    |this, _, window, cx| {
-                        this.open_studio(StudioTool::Arrow, window, cx);
                     },
                 )),
             )
