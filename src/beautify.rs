@@ -979,14 +979,188 @@ struct MoveAnnotationDrag {
     snapshot_saved: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TextHandle {
+    Left,
+    Right,
+    TopLeft,
+    TopRight,
+    BottomLeft,
+    BottomRight,
+}
+
+impl TextHandle {
+    fn is_left(self) -> bool {
+        matches!(self, TextHandle::Left | TextHandle::TopLeft | TextHandle::BottomLeft)
+    }
+
+    fn is_top(self) -> bool {
+        matches!(self, TextHandle::TopLeft | TextHandle::TopRight)
+    }
+
+    fn is_corner(self) -> bool {
+        !matches!(self, TextHandle::Left | TextHandle::Right)
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ResizeTextState {
+    handle: TextHandle,
+    origin_x: f32,
+    anchor_right: f32,
+    start_y: f32,
+    start_scale: u32,
+}
+
 #[derive(Debug, Clone, Copy)]
 struct ResizeTextDrag {
     index: usize,
-    origin_x: f32,
-    start_y: f32,
-    start_scale: u32,
-    width_only: bool,
+    state: ResizeTextState,
     snapshot_saved: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum PendingTextDrag {
+    Move { last_x: f32, last_y: f32 },
+    Resize(ResizeTextState),
+    CalloutResize { anchor_x: f32, anchor_y: f32 },
+}
+
+fn hit_test_text_handle(
+    sx: f32,
+    sy: f32,
+    bx: f32,
+    by: f32,
+    bw: f32,
+    bh: f32,
+    tol: f32,
+) -> Option<TextHandle> {
+    let left = bx - 6.0;
+    let right = bx + bw + 6.0;
+    let top = by - 6.0;
+    let bottom = by + bh + 6.0;
+
+    let corners = [
+        (TextHandle::TopLeft, left, top),
+        (TextHandle::TopRight, right, top),
+        (TextHandle::BottomLeft, left, bottom),
+        (TextHandle::BottomRight, right, bottom),
+    ];
+    if let Some((h, _)) = corners
+        .into_iter()
+        .map(|(h, hx, hy)| (h, ((sx - hx).powi(2) + (sy - hy).powi(2)).sqrt()))
+        .filter(|(_, d)| *d <= tol)
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+    {
+        return Some(h);
+    }
+
+    // Entire vertical edge bars are grabbable so widening/reflowing is effortless.
+    let edge_tol = (tol * 0.75).max(12.0);
+    let in_v = sy >= top - 4.0 && sy <= bottom + 4.0;
+    if in_v && (sx - left).abs() <= edge_tol {
+        return Some(TextHandle::Left);
+    }
+    if in_v && (sx - right).abs() <= edge_tol {
+        return Some(TextHandle::Right);
+    }
+    None
+}
+
+fn compute_text_resize(
+    state: ResizeTextState,
+    sx: f32,
+    sy: f32,
+    max_w: f32,
+) -> (Option<f32>, f32, u32) {
+    let (next_x, next_w) = if state.handle.is_left() {
+        let w = (state.anchor_right - sx).clamp(60.0, max_w);
+        (Some(state.anchor_right - w), w)
+    } else {
+        let w = (sx - state.origin_x).clamp(60.0, max_w);
+        (None, w)
+    };
+    let next_scale = if state.handle.is_corner() {
+        let raw_dy = if state.handle.is_top() {
+            state.start_y - sy
+        } else {
+            sy - state.start_y
+        };
+        let scale_delta = (raw_dy / 22.0).round() as i32;
+        (state.start_scale as i32 + scale_delta).clamp(1, 6) as u32
+    } else {
+        state.start_scale
+    };
+    (next_x, next_w, next_scale)
+}
+
+fn push_text_selection_handles(
+    list: &mut Vec<Annotation>,
+    bx: f32,
+    by: f32,
+    bw: f32,
+    bh: f32,
+    sc: f32,
+) {
+    let left = (bx - 6.0) * sc;
+    let right = (bx + bw + 6.0) * sc;
+    let top = (by - 6.0) * sc;
+    let bottom = (by + bh + 6.0) * sc;
+    let mid_y = (top + bottom) * 0.5;
+    let pill_h = (bottom - top).clamp(18.0, 32.0) * 0.55;
+
+    // Frame
+    list.push(Annotation::Rect {
+        x: left,
+        y: top,
+        w: right - left,
+        h: bottom - top,
+        color: [56, 189, 248, 220],
+        thickness: 1.5,
+        filled: false,
+    });
+    // Left & right edge wrap-width grip pills
+    for hx in [left, right] {
+        list.push(Annotation::Rect {
+            x: hx - 3.5,
+            y: mid_y - pill_h * 0.5,
+            w: 7.0,
+            h: pill_h,
+            color: [255, 255, 255, 255],
+            thickness: 2.0,
+            filled: true,
+        });
+        list.push(Annotation::Rect {
+            x: hx - 3.5,
+            y: mid_y - pill_h * 0.5,
+            w: 7.0,
+            h: pill_h,
+            color: [56, 189, 248, 255],
+            thickness: 1.5,
+            filled: false,
+        });
+    }
+    // All 4 corner resize handles (width + font size)
+    for (hx, hy) in [(left, top), (right, top), (left, bottom), (right, bottom)] {
+        list.push(Annotation::Rect {
+            x: hx - 5.0,
+            y: hy - 5.0,
+            w: 10.0,
+            h: 10.0,
+            color: [255, 255, 255, 255],
+            thickness: 1.5,
+            filled: true,
+        });
+        list.push(Annotation::Rect {
+            x: hx - 5.0,
+            y: hy - 5.0,
+            w: 10.0,
+            h: 10.0,
+            color: [56, 189, 248, 255],
+            thickness: 2.2,
+            filled: false,
+        });
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1041,6 +1215,7 @@ struct StudioView {
     resize_box_drag: Option<ResizeBoxDrag>,
     selected_annotation: Option<usize>,
     pending_text: Option<PendingText>,
+    pending_text_drag: Option<PendingTextDrag>,
     export_format: ExportImageFormat,
     sidebar_tab: SidebarTab,
     sidebar_collapsed: bool,
@@ -1133,6 +1308,7 @@ impl StudioView {
             resize_box_drag: None,
             selected_annotation: None,
             pending_text: None,
+            pending_text_drag: None,
             export_format: ExportImageFormat::Png,
             sidebar_tab: SidebarTab::Frame,
             sidebar_collapsed: true,
@@ -1553,7 +1729,41 @@ impl StudioView {
                     color: self.active_color,
                     scale: ((pending.scale as f32) * sc).round().max(1.0) as u32,
                 });
+                let (bx, by, bw, bh) = (pending.x, pending.y, pending.callout_w, pending.callout_h);
+                let left = (bx - 6.0) * sc;
+                let right = (bx + bw + 6.0) * sc;
+                let top = (by - 6.0) * sc;
+                let bottom = (by + bh + 6.0) * sc;
+                list.push(Annotation::Rect {
+                    x: left,
+                    y: top,
+                    w: right - left,
+                    h: bottom - top,
+                    color: [56, 189, 248, 220],
+                    thickness: 1.5,
+                    filled: false,
+                });
+                for (hx, hy) in [(left, top), (right, top), (left, bottom), (right, bottom)] {
+                    list.push(Annotation::Rect {
+                        x: hx - 5.0,
+                        y: hy - 5.0,
+                        w: 10.0,
+                        h: 10.0,
+                        color: [56, 189, 248, 255],
+                        thickness: 2.5,
+                        filled: false,
+                    });
+                }
             } else {
+                let source_ann = Annotation::Text {
+                    x: pending.x,
+                    y: pending.y,
+                    text: txt.clone(),
+                    color: self.active_color,
+                    scale: pending.scale,
+                    max_width: pending.max_width,
+                };
+                let (bx, by, bw, bh) = source_ann.bounding_box();
                 list.push(Annotation::Text {
                     x: pending.x * sc,
                     y: pending.y * sc,
@@ -1562,45 +1772,27 @@ impl StudioView {
                     scale: ((pending.scale as f32) * sc).round().max(1.0) as u32,
                     max_width: pending.max_width.map(|mw| mw * sc),
                 });
+                push_text_selection_handles(&mut list, bx, by, bw, bh, sc);
             }
         }
         if let Some(sel_idx) = self.selected_annotation {
             if let Some(ann) = self.history.items().get(sel_idx) {
                 let (bx, by, bw, bh) = ann.bounding_box();
-                list.push(Annotation::Rect {
-                    x: (bx - 6.0) * sc,
-                    y: (by - 6.0) * sc,
-                    w: (bw + 12.0) * sc,
-                    h: (bh + 12.0) * sc,
-                    color: [56, 189, 248, 220],
-                    thickness: 1.5,
-                    filled: false,
-                });
                 match ann {
                     Annotation::Text { .. } => {
-                        // Right-edge wrap width handle
-                        list.push(Annotation::Rect {
-                            x: (bx + bw + 6.0) * sc - 5.0,
-                            y: (by + bh * 0.5) * sc - 5.0,
-                            w: 10.0,
-                            h: 10.0,
-                            color: [255, 255, 255, 255],
-                            thickness: 2.5,
-                            filled: false,
-                        });
-                        // Bottom-right corner font-size & width handle
-                        list.push(Annotation::Rect {
-                            x: (bx + bw + 6.0) * sc - 5.0,
-                            y: (by + bh + 6.0) * sc - 5.0,
-                            w: 10.0,
-                            h: 10.0,
-                            color: [56, 189, 248, 255],
-                            thickness: 3.0,
-                            filled: false,
-                        });
+                        push_text_selection_handles(&mut list, bx, by, bw, bh, sc);
                     }
                     Annotation::Arrow { x1, y1, x2, y2, .. }
                     | Annotation::Line { x1, y1, x2, y2, .. } => {
+                        list.push(Annotation::Rect {
+                            x: (bx - 6.0) * sc,
+                            y: (by - 6.0) * sc,
+                            w: (bw + 12.0) * sc,
+                            h: (bh + 12.0) * sc,
+                            color: [56, 189, 248, 220],
+                            thickness: 1.5,
+                            filled: false,
+                        });
                         for (hx, hy) in [(*x1, *y1), (*x2, *y2)] {
                             list.push(Annotation::Rect {
                                 x: hx * sc - 5.0,
@@ -1614,6 +1806,15 @@ impl StudioView {
                         }
                     }
                     other if other.is_box_resizable() => {
+                        list.push(Annotation::Rect {
+                            x: (bx - 6.0) * sc,
+                            y: (by - 6.0) * sc,
+                            w: (bw + 12.0) * sc,
+                            h: (bh + 12.0) * sc,
+                            color: [56, 189, 248, 220],
+                            thickness: 1.5,
+                            filled: false,
+                        });
                         for (hx, hy) in [
                             (bx, by),
                             (bx + bw, by),
@@ -1631,7 +1832,17 @@ impl StudioView {
                             });
                         }
                     }
-                    _ => {}
+                    _ => {
+                        list.push(Annotation::Rect {
+                            x: (bx - 6.0) * sc,
+                            y: (by - 6.0) * sc,
+                            w: (bw + 12.0) * sc,
+                            h: (bh + 12.0) * sc,
+                            color: [56, 189, 248, 220],
+                            thickness: 1.5,
+                            filled: false,
+                        });
+                    }
                 }
             }
         }
@@ -2062,6 +2273,7 @@ impl StudioView {
     }
 
     fn commit_pending_text(&mut self, window: Option<&mut Window>) {
+        self.pending_text_drag = None;
         if let Some(pending) = self.pending_text.take() {
             if !pending.buffer.trim().is_empty() {
                 let ann = if pending.is_callout {
@@ -2290,7 +2502,8 @@ impl StudioView {
     }
 
     fn adjust_text_width(&mut self, next_width: Option<f32>, window: &mut Window) {
-        let clamped = next_width.map(|w| w.clamp(80.0, 900.0));
+        let max_w = (self.full_source.width() as f32).max(1600.0);
+        let clamped = next_width.map(|w| w.clamp(60.0, max_w));
         self.text_box_width = clamped;
         if let Some(ref mut pending) = self.pending_text {
             pending.max_width = clamped;
@@ -2550,6 +2763,83 @@ impl StudioView {
             return;
         };
 
+        // Allow dragging or resizing the active text/callout box while typing.
+        if let Some(ref pending) = self.pending_text {
+            let handle_tol = 20.0 * self.stroke_scale();
+            if pending.is_callout {
+                let (bx, by, bw, bh) = (pending.x, pending.y, pending.callout_w, pending.callout_h);
+                let corners = [
+                    (bx - 6.0, by - 6.0, bx + bw, by + bh),
+                    (bx + bw + 6.0, by - 6.0, bx, by + bh),
+                    (bx - 6.0, by + bh + 6.0, bx + bw, by),
+                    (bx + bw + 6.0, by + bh + 6.0, bx, by),
+                ];
+                let corner_hit = corners
+                    .into_iter()
+                    .map(|(hx, hy, ax, ay)| {
+                        (((sx - hx).powi(2) + (sy - hy).powi(2)).sqrt(), ax, ay)
+                    })
+                    .filter(|(d, _, _)| *d <= handle_tol)
+                    .min_by(|a, b| a.0.total_cmp(&b.0));
+                if let Some((_, anchor_x, anchor_y)) = corner_hit {
+                    self.pending_text_drag = Some(PendingTextDrag::CalloutResize {
+                        anchor_x,
+                        anchor_y,
+                    });
+                    cx.notify();
+                    return;
+                }
+                if sx >= bx - 10.0 && sx <= bx + bw + 10.0 && sy >= by - 10.0 && sy <= by + bh + 10.0 {
+                    self.pending_text_drag = Some(PendingTextDrag::Move {
+                        last_x: sx,
+                        last_y: sy,
+                    });
+                    cx.notify();
+                    return;
+                }
+            } else {
+                let txt = if pending.buffer.is_empty() {
+                    "TYPE...".to_owned()
+                } else {
+                    pending.buffer.clone()
+                };
+                let (bx, by, bw, bh) = Annotation::Text {
+                    x: pending.x,
+                    y: pending.y,
+                    text: txt,
+                    color: self.active_color,
+                    scale: pending.scale,
+                    max_width: pending.max_width,
+                }
+                .bounding_box();
+                if let Some(handle) = hit_test_text_handle(sx, sy, bx, by, bw, bh, handle_tol) {
+                    self.pending_text_drag = Some(PendingTextDrag::Resize(ResizeTextState {
+                        handle,
+                        origin_x: bx,
+                        anchor_right: bx + bw,
+                        start_y: sy,
+                        start_scale: pending.scale,
+                    }));
+                    self.toast = Some(if handle.is_corner() {
+                        "Dragging corner — resize text box & font size".into()
+                    } else {
+                        "Dragging edge — adjust text wrap width".into()
+                    });
+                    cx.notify();
+                    return;
+                }
+                if sx >= bx - 10.0 && sx <= bx + bw + 10.0 && sy >= by - 10.0 && sy <= by + bh + 10.0 {
+                    self.pending_text_drag = Some(PendingTextDrag::Move {
+                        last_x: sx,
+                        last_y: sy,
+                    });
+                    self.toast = Some("Dragging text box — release to continue typing".into());
+                    cx.notify();
+                    return;
+                }
+            }
+        }
+
         self.commit_pending_text(Some(window));
 
         match self.tool {
@@ -2572,18 +2862,19 @@ impl StudioView {
                     if let Some(Annotation::Text { scale, .. }) = self.history.items().get(sel_idx) {
                         let ann = &self.history.items()[sel_idx];
                         let (bx, by, bw, bh) = ann.bounding_box();
-                        let handle_tol = 18.0 * self.stroke_scale();
-                        let near_right = (sx - (bx + bw + 6.0)).abs() <= handle_tol
-                            && (sy - (by + bh * 0.5)).abs() <= handle_tol;
-                        let near_corner = (sx - (bx + bw + 6.0)).abs() <= handle_tol
-                            && (sy - (by + bh + 6.0)).abs() <= handle_tol;
-                        if near_right || near_corner {
+                        let handle_tol = 20.0 * self.stroke_scale();
+                        if let Some(handle) =
+                            hit_test_text_handle(sx, sy, bx, by, bw, bh, handle_tol)
+                        {
                             self.resize_text_drag = Some(ResizeTextDrag {
                                 index: sel_idx,
-                                origin_x: bx,
-                                start_y: sy,
-                                start_scale: *scale,
-                                width_only: near_right && !near_corner,
+                                state: ResizeTextState {
+                                    handle,
+                                    origin_x: bx,
+                                    anchor_right: bx + bw,
+                                    start_y: sy,
+                                    start_scale: *scale,
+                                },
                                 snapshot_saved: false,
                             });
                             cx.notify();
@@ -2684,25 +2975,25 @@ impl StudioView {
                         Some(Annotation::Text { scale, .. }) => {
                             let ann = &self.history.items()[sel_idx];
                             let (bx, by, bw, bh) = ann.bounding_box();
-                            let handle_tol = 18.0 * self.stroke_scale();
-                            let near_right = (sx - (bx + bw + 6.0)).abs() <= handle_tol
-                                && (sy - (by + bh * 0.5)).abs() <= handle_tol;
-                            let near_corner = (sx - (bx + bw + 6.0)).abs() <= handle_tol
-                                && (sy - (by + bh + 6.0)).abs() <= handle_tol;
-                            if near_right || near_corner {
-                                let width_only = near_right && !near_corner;
+                            let handle_tol = 20.0 * self.stroke_scale();
+                            if let Some(handle) =
+                                hit_test_text_handle(sx, sy, bx, by, bw, bh, handle_tol)
+                            {
                                 self.resize_text_drag = Some(ResizeTextDrag {
                                     index: sel_idx,
-                                    origin_x: bx,
-                                    start_y: sy,
-                                    start_scale: *scale,
-                                    width_only,
+                                    state: ResizeTextState {
+                                        handle,
+                                        origin_x: bx,
+                                        anchor_right: bx + bw,
+                                        start_y: sy,
+                                        start_scale: *scale,
+                                    },
                                     snapshot_saved: false,
                                 });
-                                self.toast = Some(if width_only {
-                                    "Dragging edge — adjust text wrap width".into()
-                                } else {
+                                self.toast = Some(if handle.is_corner() {
                                     "Dragging corner — adjust text box width & size".into()
+                                } else {
+                                    "Dragging edge — adjust text wrap width".into()
                                 });
                                 cx.notify();
                                 return;
@@ -2995,29 +3286,86 @@ impl StudioView {
             return;
         }
 
+        if let Some(pdrag) = self.pending_text_drag {
+            if let Some((sx, sy)) = self.window_pos_to_source(event.position, window) {
+                let max_w = (self.full_source.width() as f32).max(1600.0);
+                match pdrag {
+                    PendingTextDrag::Move { last_x, last_y } => {
+                        let dx = sx - last_x;
+                        let dy = sy - last_y;
+                        if dx.abs() > 0.01 || dy.abs() > 0.01 {
+                            if let Some(ref mut pending) = self.pending_text {
+                                pending.x += dx;
+                                pending.y += dy;
+                            }
+                            self.pending_text_drag = Some(PendingTextDrag::Move {
+                                last_x: sx,
+                                last_y: sy,
+                            });
+                            self.mark_preview_dirty();
+                            cx.notify();
+                        }
+                    }
+                    PendingTextDrag::Resize(state) => {
+                        let (next_x, next_w, next_scale) =
+                            compute_text_resize(state, sx, sy, max_w);
+                        self.text_box_width = Some(next_w);
+                        self.text_scale = next_scale;
+                        if let Some(ref mut pending) = self.pending_text {
+                            if let Some(nx) = next_x {
+                                pending.x = nx;
+                            }
+                            pending.max_width = Some(next_w);
+                            if state.handle.is_corner() {
+                                pending.scale = next_scale;
+                            }
+                        }
+                        self.mark_preview_dirty();
+                        cx.notify();
+                    }
+                    PendingTextDrag::CalloutResize { anchor_x, anchor_y } => {
+                        let nx = anchor_x.min(sx);
+                        let ny = anchor_y.min(sy);
+                        let nw = (sx - anchor_x).abs().clamp(60.0, max_w);
+                        let nh = (sy - anchor_y).abs().clamp(40.0, 800.0);
+                        if let Some(ref mut pending) = self.pending_text {
+                            pending.x = nx;
+                            pending.y = ny;
+                            pending.callout_w = nw;
+                            pending.callout_h = nh;
+                            pending.max_width = Some((nw - 20.0).max(40.0));
+                        }
+                        self.mark_preview_dirty();
+                        cx.notify();
+                    }
+                }
+            }
+            return;
+        }
+
         if let Some(mut rtd) = self.resize_text_drag {
             if let Some((sx, sy)) = self.window_pos_to_source(event.position, window) {
                 if !rtd.snapshot_saved {
                     self.history.save_undo_snapshot();
                     rtd.snapshot_saved = true;
                 }
-                let next_w = (sx - rtd.origin_x).clamp(80.0, 900.0);
-                let next_scale = if rtd.width_only {
-                    rtd.start_scale
-                } else {
-                    let scale_delta = ((sy - rtd.start_y) / 24.0).round() as i32;
-                    (rtd.start_scale as i32 + scale_delta).clamp(1, 6) as u32
-                };
+                let max_w = (self.full_source.width() as f32).max(1600.0);
+                let (next_x, next_w, next_scale) =
+                    compute_text_resize(rtd.state, sx, sy, max_w);
                 self.resize_text_drag = Some(rtd);
                 self.text_box_width = Some(next_w);
                 self.text_scale = next_scale;
                 if let Some(Annotation::Text {
+                    ref mut x,
                     ref mut scale,
                     ref mut max_width,
                     ..
                 }) = self.history.get_mut(rtd.index)
                 {
-                    if !rtd.width_only {
+                    if let Some(nx) = next_x {
+                        *x = nx;
+                    }
+                    if rtd.state.handle.is_corner() {
                         *scale = next_scale;
                     }
                     *max_width = Some(next_w);
@@ -3118,6 +3466,7 @@ impl StudioView {
         self.brightness_dragging = false;
         self.move_drag = None;
         self.resize_text_drag = None;
+        self.pending_text_drag = None;
         self.endpoint_drag = None;
         self.resize_box_drag = None;
 
@@ -3200,8 +3549,9 @@ impl StudioView {
                 )
             } else if w >= 36.0 && h >= 18.0 {
                 let sc = ((h / 16.0).round().clamp(1.0, 6.0)) as u32;
+                let max_w = (self.full_source.width() as f32).max(1600.0);
                 self.text_scale = sc;
-                self.text_box_width = Some(w.clamp(80.0, 900.0));
+                self.text_box_width = Some(w.clamp(60.0, max_w));
                 (min_x, min_y, sc, self.text_box_width, 0.0, 0.0)
             } else {
                 (drag.start_x, drag.start_y, self.text_scale, self.text_box_width, 0.0, 0.0)
@@ -3217,9 +3567,9 @@ impl StudioView {
                 callout_h: ch,
             });
             self.toast = Some(if is_callout {
-                "Type callout text, Enter to place, Esc to cancel".into()
+                "Type callout · drag to move, corners resize · Enter to place".into()
             } else {
-                "Type text (adjust Size/Width in sidebar), Enter to place, Esc to cancel".into()
+                "Type text · drag to move, edges widen, corners resize · Enter to place".into()
             });
             self.rebuild_preview(Some(window));
             cx.notify();
@@ -3460,6 +3810,7 @@ impl StudioView {
             match key {
                 "escape" => {
                     self.pending_text = None;
+                    self.pending_text_drag = None;
                     self.toast = None;
                     self.rebuild_preview(Some(window));
                     cx.notify();
@@ -5154,21 +5505,58 @@ impl Render for StudioView {
                                     div()
                                         .text_xs()
                                         .text_color(self.palette.text_primary)
-                                        .child("QR Code Generator"),
+                                        .child("QR Code"),
                                 )
                                 .child(
-                                    ghost_btn("qr-paste".into(), "Paste".into(), false).on_click(
-                                        cx.listener(|this, _, _, cx| {
-                                            if let Ok(txt) = capture::read_text_from_clipboard() {
-                                                this.qr_input_active = true;
-                                                this.qr_insert_str(txt.trim());
-                                                cx.notify();
-                                            } else {
-                                                this.toast = Some("Clipboard has no text".into());
-                                                cx.notify();
-                                            }
-                                        }),
-                                    ),
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_1()
+                                        .child(
+                                            ghost_btn("qr-scan".into(), "Scan".into(), false)
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    let codes =
+                                                        crate::qr::decode_qr_rgba(&this.full_source);
+                                                    if let Some(first) = codes.first() {
+                                                        let joined = codes.join("\n");
+                                                        let _ = copy_text_to_clipboard(&joined);
+                                                        this.qr_input_buf = first
+                                                            .trim()
+                                                            .chars()
+                                                            .take(200)
+                                                            .collect();
+                                                        this.qr_cursor = this.qr_input_buf.len();
+                                                        this.qr_sel_anchor = Some(0);
+                                                        this.qr_input_active = true;
+                                                        this.toast = Some(format!(
+                                                            "Scanned {} QR code(s) & copied",
+                                                            codes.len()
+                                                        ));
+                                                    } else {
+                                                        this.toast = Some(
+                                                            "No QR code found in screenshot".into(),
+                                                        );
+                                                    }
+                                                    cx.notify();
+                                                })),
+                                        )
+                                        .child(
+                                            ghost_btn("qr-paste".into(), "Paste".into(), false)
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    if let Ok(txt) =
+                                                        capture::read_text_from_clipboard()
+                                                    {
+                                                        this.qr_input_active = true;
+                                                        this.qr_insert_str(txt.trim());
+                                                        cx.notify();
+                                                    } else {
+                                                        this.toast =
+                                                            Some("Clipboard has no text".into());
+                                                        cx.notify();
+                                                    }
+                                                })),
+                                        ),
                                 ),
                         )
                         .child(
@@ -5612,6 +6000,55 @@ impl Render for StudioView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn text_box_six_handle_hit_test_and_resize() {
+        let (bx, by, bw, bh) = (100.0, 50.0, 200.0, 60.0);
+        assert_eq!(
+            hit_test_text_handle(94.0, 44.0, bx, by, bw, bh, 18.0),
+            Some(TextHandle::TopLeft)
+        );
+        assert_eq!(
+            hit_test_text_handle(306.0, 116.0, bx, by, bw, bh, 18.0),
+            Some(TextHandle::BottomRight)
+        );
+        // Grabbing anywhere along left or right edge works (not just midpoint).
+        assert_eq!(
+            hit_test_text_handle(94.0, 72.0, bx, by, bw, bh, 18.0),
+            Some(TextHandle::Left)
+        );
+        assert_eq!(
+            hit_test_text_handle(306.0, 90.0, bx, by, bw, bh, 18.0),
+            Some(TextHandle::Right)
+        );
+        assert_eq!(hit_test_text_handle(200.0, 80.0, bx, by, bw, bh, 18.0), None);
+
+        // Left-edge drag anchors right edge and updates x + width cleanly.
+        let left_state = ResizeTextState {
+            handle: TextHandle::Left,
+            origin_x: 100.0,
+            anchor_right: 300.0,
+            start_y: 80.0,
+            start_scale: 2,
+        };
+        let (nx, nw, sc) = compute_text_resize(left_state, 60.0, 140.0, 1600.0);
+        assert_eq!(nx, Some(60.0));
+        assert_eq!(nw, 240.0);
+        assert_eq!(sc, 2);
+
+        // Top-left corner drag grows font scale when dragged upward and supports wide boxes.
+        let tl_state = ResizeTextState {
+            handle: TextHandle::TopLeft,
+            origin_x: 100.0,
+            anchor_right: 1300.0,
+            start_y: 100.0,
+            start_scale: 2,
+        };
+        let (nx, nw, sc) = compute_text_resize(tl_state, 100.0, 56.0, 1600.0);
+        assert_eq!(nx, Some(100.0));
+        assert_eq!(nw, 1200.0);
+        assert_eq!(sc, 4);
+    }
 
     #[test]
     fn canvas_layout_supports_auto_and_aspect_presets() {

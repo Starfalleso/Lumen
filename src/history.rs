@@ -69,6 +69,31 @@ pub fn prune_history_dir(dir: &Path, limit: usize) -> Result<usize> {
     Ok(removed)
 }
 
+/// Returns `(file_count, total_bytes)` for saved `.png` history files in `dir`.
+pub fn history_stats(dir: &Path) -> (usize, u64) {
+    let files = sorted_png_paths(dir);
+    let total_bytes: u64 = files
+        .iter()
+        .filter_map(|p| fs::metadata(p).ok().map(|m| m.len()))
+        .sum();
+    (files.len(), total_bytes)
+}
+
+/// Deletes all saved `.png` history files in `dir`, returning the number removed.
+pub fn clear_history_dir(dir: &Path) -> Result<usize> {
+    if !dir.exists() {
+        return Ok(0);
+    }
+    let files = sorted_png_paths(dir);
+    let mut removed = 0usize;
+    for path in files {
+        if fs::remove_file(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    Ok(removed)
+}
+
 fn sorted_png_paths(dir: &Path) -> Vec<PathBuf> {
     let Ok(rd) = fs::read_dir(dir) else {
         return Vec::new();

@@ -147,7 +147,7 @@ impl CornerStack {
         };
 
         let palette = config.theme.palette();
-        let timeout_ms = (config.stack_timeout_secs.max(1)) * 1000;
+        let timeout_ms = config.stack_timeout_secs * 1000;
         let mut hwnd_out = 0isize;
 
         let handle = cx.open_window(opts, |window, cx| {
@@ -287,6 +287,10 @@ impl StackCardView {
     }
 
     fn start_auto_dismiss_timer(&mut self, cx: &mut Context<Self>) {
+        // 0 means stay on screen indefinitely until manually dismissed.
+        if self.remaining_ms == 0 {
+            return;
+        }
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()

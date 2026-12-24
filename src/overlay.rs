@@ -193,7 +193,74 @@ fn uninstall_guard(window: &Window) {
     }
 }
 
-/// Captures the monitor under the cursor immediately, copies to clipboard, and opens CornerStack.
+/// Runs configured ShareX-style After Capture Tasks on `img` and opens any target windows.
+fn execute_after_capture_pipeline(
+    mut img: image::RgbaImage,
+    screen_rect: Option<PhysicalRect>,
+    cfg: Config,
+    cx: &mut App,
+) -> Result<()> {
+    let tasks = &cfg.after_capture;
+
+    if tasks.auto_redact_secrets {
+        if let Ok(out) = ocr::recognize_image(&img) {
+            let secrets = ocr::detect_secret_boxes(&out.words);
+            if !secrets.is_empty() {
+                let anns: Vec<crate::annotate::Annotation> = secrets
+                    .into_iter()
+                    .map(|m| crate::annotate::Annotation::Blur {
+                        x: m.x,
+                        y: m.y,
+                        w: m.w,
+                        h: m.h,
+                        block_size: 12,
+                        label: Some(m.kind.to_owned()),
+                    })
+                    .collect();
+                img = crate::annotate::apply_annotations(&img, &anns);
+            }
+        }
+    }
+
+    let mut copied_text = false;
+    if tasks.auto_scan_qr {
+        let codes = crate::qr::decode_qr_rgba(&img);
+        if !codes.is_empty() {
+            let joined = codes.join("\n");
+            if copy_text_to_clipboard(&joined).is_ok() {
+                copied_text = true;
+            }
+        }
+    }
+    if tasks.auto_ocr_copy && !copied_text {
+        if let Ok(out) = ocr::recognize_image(&img) {
+            if !out.full_text.trim().is_empty() && copy_text_to_clipboard(&out.full_text).is_ok() {
+                copied_text = true;
+            }
+        }
+    }
+
+    if cfg.auto_copy && !copied_text {
+        copy_image_to_clipboard(&img)?;
+    }
+
+    let saved_path = if tasks.auto_save {
+        capture::save_image_with_ext_to_dir(&img, &cfg.save_dir, tasks.auto_save_format.ext()).ok()
+    } else {
+        None
+    };
+
+    if tasks.auto_open_studio {
+        StudioWindow::open(img, StudioTool::Select, cfg, cx)?;
+    } else if tasks.auto_pin {
+        PinWindow::open(img, screen_rect, cfg, cx)?;
+    } else if tasks.show_corner_stack {
+        CornerStack::push(img, saved_path, cfg, cx)?;
+    }
+    Ok(())
+}
+
+/// Captures the monitor under the cursor immediately and runs the After Capture Tasks pipeline.
 pub fn capture_full_screen_now(cfg: Config, cx: &mut App) -> Result<()> {
     let desktop = capture::freeze_all_monitors()?;
     let (cx_pos, cy_pos) = capture::cursor_screen_pos().unwrap_or((0, 0));
@@ -204,11 +271,7 @@ pub fn capture_full_screen_now(cfg: Config, cx: &mut App) -> Result<()> {
         .or_else(|| desktop.monitors.first())
         .ok_or_else(|| anyhow::anyhow!("no monitors available"))?;
     let img = capture::capture_screen_rect_rgba(mon.bounds)?;
-    if cfg.auto_copy {
-        copy_image_to_clipboard(&img)?;
-    }
-    CornerStack::push(img, None, cfg, cx)?;
-    Ok(())
+    execute_after_capture_pipeline(img, Some(mon.bounds), cfg, cx)
 }
 
 /// Manages an active multi-monitor capture overlay session.
@@ -529,19 +592,41 @@ impl OverlayView {
     }
 
     fn copy_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        match self.crop_active_selection().and_then(|(img, _)| {
-            copy_image_to_clipboard(&img)?;
-            Ok(img)
-        }) {
-            Ok(img) => {
+        match self.crop_active_selection() {
+            Ok((img, screen_rect)) => {
                 let cfg = self.config.clone();
                 self.close_session(window, cx);
                 App::defer(cx, move |cx| {
-                    let _ = CornerStack::push(img, None, cfg, cx);
+                    let _ = execute_after_capture_pipeline(img, Some(screen_rect), cfg, cx);
                 });
             }
             Err(err) => {
                 self.toast = Some(format!("Copy failed: {err}"));
+                cx.notify();
+            }
+        }
+    }
+
+    fn qr_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.crop_active_selection() {
+            Ok((img, _)) => {
+                let codes = crate::qr::decode_qr_rgba(&img);
+                if codes.is_empty() {
+                    self.toast = Some("No QR code detected in selection".into());
+                    cx.notify();
+                } else {
+                    let joined = codes.join("\n");
+                    match copy_text_to_clipboard(&joined) {
+                        Ok(()) => self.close_session(window, cx),
+                        Err(err) => {
+                            self.toast = Some(format!("Clipboard failed: {err}"));
+                            cx.notify();
+                        }
+                    }
+                }
+            }
+            Err(err) => {
+                self.toast = Some(format!("QR scan failed: {err}"));
                 cx.notify();
             }
         }
@@ -677,10 +762,54 @@ impl OverlayView {
         }
     }
 
+    fn reset_to_hovering(&mut self, cx: &mut Context<Self>) {
+        win_window::unclip_cursor();
+        win_window::release_mouse_capture();
+        self.drag_origin = None;
+        self.adjust_drag = None;
+        self.toast = None;
+        let mon = self.monitor();
+        let (cursor_x, cursor_y) = capture::cursor_screen_pos()
+            .map(|(sx, sy)| {
+                (
+                    (sx - mon.bounds.x).clamp(0, mon.width as i32 - 1),
+                    (sy - mon.bounds.y).clamp(0, mon.height as i32 - 1),
+                )
+            })
+            .unwrap_or((0, 0));
+        let hovered_window = self
+            .desktop
+            .window_at_point(mon.bounds.x + cursor_x, mon.bounds.y + cursor_y, mon.bounds)
+            .map(|w| to_monitor_local(w, mon.bounds));
+        self.state = SelectionState::Hovering {
+            cursor_x,
+            cursor_y,
+            hovered_window,
+        };
+        cx.notify();
+    }
+
+    fn is_full_monitor_rect(&self, rect: PhysicalRect) -> bool {
+        let mon = self.monitor();
+        rect.x == 0
+            && rect.y == 0
+            && rect.width == mon.width as i32
+            && rect.height == mon.height as i32
+    }
+
     fn select_full_monitor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let already_full = matches!(
+            self.state,
+            SelectionState::Selected { rect, .. } if self.is_full_monitor_rect(rect)
+        );
+        if already_full && matches!(self.mode, CaptureMode::Region | CaptureMode::Window) {
+            self.reset_to_hovering(cx);
+            return;
+        }
         let mon = self.monitor();
         let rect = PhysicalRect::new(0, 0, mon.width as i32, mon.height as i32);
         self.drag_origin = None;
+        self.adjust_drag = None;
         self.toast = None;
         self.state = SelectionState::Selected {
             rect,
@@ -697,7 +826,7 @@ impl OverlayView {
             }
             CaptureMode::Region | CaptureMode::Window => {
                 self.toast = Some(
-                    "Full screen selected — click Copy / Save / Studio or press Enter".into(),
+                    "Full screen selected — click Region (or Full again) to re-select".into(),
                 );
                 cx.notify();
             }
@@ -725,14 +854,10 @@ impl OverlayView {
                     self.start_recording(crate::recorder::RecordFormat::Gif, window, cx);
                     return;
                 }
-                CaptureMode::Window => {
-                    self.state = SelectionState::Hovering {
-                        cursor_x: 0,
-                        cursor_y: 0,
-                        hovered_window: None,
-                    };
+                CaptureMode::Window | CaptureMode::Region => {
+                    self.reset_to_hovering(cx);
+                    return;
                 }
-                CaptureMode::Region => {}
             }
         }
         cx.notify();
@@ -767,147 +892,13 @@ impl OverlayView {
         }
     }
 
-    fn on_mouse_move(
+    fn finalize_pointer_release(
         &mut self,
-        event: &MouseMoveEvent,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let (lx, ly) = self.to_local_px(event.position);
-
-        if let Some((handle, sx, sy, orig)) = self.adjust_drag {
-            let mon = self.monitor();
-            let next = adjust_selection_rect(
-                orig,
-                handle,
-                lx - sx,
-                ly - sy,
-                mon.width as i32,
-                mon.height as i32,
-            );
-            self.state = SelectionState::Selected {
-                rect: next,
-                is_window_capture: false,
-            };
-            cx.notify();
-            return;
-        }
-
-        if let Some((start_x, start_y)) = self.drag_origin {
-            let dx = (lx - start_x).abs();
-            let dy = (ly - start_y).abs();
-            if self.mode != CaptureMode::Window && (dx >= 4 || dy >= 4) {
-                if let SelectionState::Dragging {
-                    current_x,
-                    current_y,
-                    ..
-                } = self.state
-                {
-                    if current_x == lx && current_y == ly {
-                        return;
-                    }
-                }
-                self.state = SelectionState::Dragging {
-                    start_x,
-                    start_y,
-                    current_x: lx,
-                    current_y: ly,
-                };
-                cx.notify();
-                return;
-            }
-        }
-
-        if let SelectionState::Hovering {
-            cursor_x,
-            cursor_y,
-            ..
-        } = self.state
-        {
-            if cursor_x == lx && cursor_y == ly {
-                return;
-            }
-            let mon = self.monitor();
-            let screen_x = mon.bounds.x + lx;
-            let screen_y = mon.bounds.y + ly;
-            let hovered_window = self
-                .desktop
-                .window_at_point(screen_x, screen_y, mon.bounds)
-                .map(|w| to_monitor_local(w, mon.bounds));
-            self.state = SelectionState::Hovering {
-                cursor_x: lx,
-                cursor_y: ly,
-                hovered_window,
-            };
-            cx.notify();
-        }
-    }
-
-    fn on_mouse_down(
-        &mut self,
-        event: &MouseDownEvent,
+        lx: i32,
+        ly: i32,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        window.focus(&self.focus_handle);
-        if event.button == MouseButton::Right {
-            self.close_session(window, cx);
-            return;
-        }
-        if event.button != MouseButton::Left {
-            return;
-        }
-        let mb = self.monitor().bounds;
-        win_window::clip_cursor_rect(mb.x, mb.y, mb.width, mb.height);
-        if let Ok(raw) = HasWindowHandle::window_handle(window) {
-            if let RawWindowHandle::Win32(win32) = raw.as_raw() {
-                win_window::capture_mouse(HWND(win32.hwnd.get() as *mut _));
-            }
-        }
-
-        if let SelectionState::Selected { rect, .. } = self.state {
-            let (lx, ly) = self.to_local_px(event.position);
-            let mon = self.monitor();
-            let is_full_monitor = rect.x == 0
-                && rect.y == 0
-                && rect.width == mon.width as i32
-                && rect.height == mon.height as i32;
-            if self.mode != CaptureMode::Window && !is_full_monitor {
-                if let Some(handle) =
-                    hit_test_selection_handle(lx, ly, rect, mon.scale_factor)
-                {
-                    self.adjust_drag = Some((handle, lx, ly, rect));
-                    cx.notify();
-                    return;
-                }
-            }
-            // Clicking outside quick bar & selection starts a fresh drag/hover unless in WindowOnly mode.
-            self.drag_origin = Some((lx, ly));
-            if self.mode != CaptureMode::Window {
-                self.state = SelectionState::Dragging {
-                    start_x: lx,
-                    start_y: ly,
-                    current_x: lx,
-                    current_y: ly,
-                };
-            }
-            cx.notify();
-            return;
-        }
-
-        let (lx, ly) = self.to_local_px(event.position);
-        self.drag_origin = Some((lx, ly));
-    }
-
-    fn on_mouse_up(
-        &mut self,
-        event: &MouseUpEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if event.button != MouseButton::Left {
-            return;
-        }
         win_window::unclip_cursor();
         win_window::release_mouse_capture();
         if self.adjust_drag.take().is_some() {
@@ -917,7 +908,6 @@ impl OverlayView {
         let Some((start_x, start_y)) = self.drag_origin.take() else {
             return;
         };
-        let (lx, ly) = self.to_local_px(event.position);
         let moved = (lx - start_x).abs() >= 4 || (ly - start_y).abs() >= 4;
 
         if moved && self.mode != CaptureMode::Window {
@@ -982,7 +972,185 @@ impl OverlayView {
                 return;
             }
             cx.notify();
+            return;
         }
+
+        // If no drag occurred and no window was hit, return to Hovering so snapping keeps working.
+        if matches!(self.state, SelectionState::Dragging { .. }) {
+            self.state = SelectionState::Hovering {
+                cursor_x: lx,
+                cursor_y: ly,
+                hovered_window: None,
+            };
+            cx.notify();
+        }
+    }
+
+    fn on_mouse_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (lx, ly) = self.to_local_px(event.position);
+
+        // Guard against missed/swallowed WM_LBUTTONUP (e.g. releasing over a toolbar,
+        // focus change, or OS drop) so drags never stay stuck until pressing Print again.
+        if (self.adjust_drag.is_some() || self.drag_origin.is_some())
+            && !win_window::is_left_mouse_down()
+        {
+            self.finalize_pointer_release(lx, ly, window, cx);
+            return;
+        }
+
+        if let Some((handle, sx, sy, orig)) = self.adjust_drag {
+            let mon = self.monitor();
+            let next = adjust_selection_rect(
+                orig,
+                handle,
+                lx - sx,
+                ly - sy,
+                mon.width as i32,
+                mon.height as i32,
+            );
+            if let SelectionState::Selected {
+                rect: prev,
+                is_window_capture: false,
+            } = self.state
+            {
+                if prev == next {
+                    return;
+                }
+            }
+            self.state = SelectionState::Selected {
+                rect: next,
+                is_window_capture: false,
+            };
+            cx.notify();
+            return;
+        }
+
+        if let Some((start_x, start_y)) = self.drag_origin {
+            let dx = (lx - start_x).abs();
+            let dy = (ly - start_y).abs();
+            if self.mode != CaptureMode::Window && (dx >= 4 || dy >= 4) {
+                if let SelectionState::Dragging {
+                    current_x,
+                    current_y,
+                    ..
+                } = self.state
+                {
+                    if current_x == lx && current_y == ly {
+                        return;
+                    }
+                }
+                self.state = SelectionState::Dragging {
+                    start_x,
+                    start_y,
+                    current_x: lx,
+                    current_y: ly,
+                };
+                cx.notify();
+                return;
+            }
+        }
+
+        if let SelectionState::Hovering {
+            cursor_x,
+            cursor_y,
+            ..
+        } = self.state
+        {
+            if cursor_x == lx && cursor_y == ly {
+                return;
+            }
+            let mon = self.monitor();
+            let screen_x = mon.bounds.x + lx;
+            let screen_y = mon.bounds.y + ly;
+            let hovered_window = self
+                .desktop
+                .window_at_point(screen_x, screen_y, mon.bounds)
+                .map(|w| to_monitor_local(w, mon.bounds));
+            self.state = SelectionState::Hovering {
+                cursor_x: lx,
+                cursor_y: ly,
+                hovered_window,
+            };
+            cx.notify();
+        }
+    }
+
+    fn on_mouse_down(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.focus_handle.is_focused(window) {
+            window.focus(&self.focus_handle);
+        }
+        if event.button == MouseButton::Right {
+            self.close_session(window, cx);
+            return;
+        }
+        if event.button != MouseButton::Left {
+            return;
+        }
+        self.adjust_drag = None;
+        self.drag_origin = None;
+        let mb = self.monitor().bounds;
+        win_window::clip_cursor_rect(mb.x, mb.y, mb.width, mb.height);
+        if let Ok(raw) = HasWindowHandle::window_handle(window) {
+            if let RawWindowHandle::Win32(win32) = raw.as_raw() {
+                win_window::capture_mouse(HWND(win32.hwnd.get() as *mut _));
+            }
+        }
+
+        if let SelectionState::Selected {
+            rect,
+            is_window_capture,
+        } = self.state
+        {
+            let (lx, ly) = self.to_local_px(event.position);
+            let mon = self.monitor();
+            let is_full_monitor = self.is_full_monitor_rect(rect);
+            if self.mode != CaptureMode::Window && !is_full_monitor && !is_window_capture {
+                if let Some(handle) =
+                    hit_test_selection_handle(lx, ly, rect, mon.scale_factor)
+                {
+                    self.adjust_drag = Some((handle, lx, ly, rect));
+                    return;
+                }
+            }
+            // Clicking outside quick bar & selection starts a fresh drag/hover unless in WindowOnly mode.
+            self.drag_origin = Some((lx, ly));
+            if self.mode != CaptureMode::Window {
+                self.state = SelectionState::Dragging {
+                    start_x: lx,
+                    start_y: ly,
+                    current_x: lx,
+                    current_y: ly,
+                };
+            }
+            cx.notify();
+            return;
+        }
+
+        let (lx, ly) = self.to_local_px(event.position);
+        self.drag_origin = Some((lx, ly));
+    }
+
+    fn on_mouse_up(
+        &mut self,
+        event: &MouseUpEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if event.button != MouseButton::Left {
+            return;
+        }
+        let (lx, ly) = self.to_local_px(event.position);
+        self.finalize_pointer_release(lx, ly, window, cx);
     }
 
     fn on_key_down(
@@ -1231,22 +1399,30 @@ impl OverlayView {
                             |_, _, _| {},
                             move |bounds, _, window, _| {
                                 for row in 0..(GRID as usize) {
-                                    for col in 0..(GRID as usize) {
-                                        let [r, g, b] = grid_rgb[row * (GRID as usize) + col];
+                                    let row_off = row * (GRID as usize);
+                                    let mut col = 0usize;
+                                    while col < GRID as usize {
+                                        let color_rgb = grid_rgb[row_off + col];
+                                        let start_col = col;
+                                        col += 1;
+                                        while col < GRID as usize && grid_rgb[row_off + col] == color_rgb {
+                                            col += 1;
+                                        }
+                                        let [r, g, b] = color_rgb;
                                         let bg = gpui::Rgba {
                                             r: r as f32 / 255.0,
                                             g: g as f32 / 255.0,
                                             b: b as f32 / 255.0,
                                             a: 1.0,
                                         };
-                                        let cell_bounds = Bounds::new(
+                                        let span_bounds = Bounds::new(
                                             Point::new(
-                                                bounds.origin.x + px((col as f32) * CELL_PX),
+                                                bounds.origin.x + px((start_col as f32) * CELL_PX),
                                                 bounds.origin.y + px((row as f32) * CELL_PX),
                                             ),
-                                            size(px(CELL_PX), px(CELL_PX)),
+                                            size(px(((col - start_col) as f32) * CELL_PX), px(CELL_PX)),
                                         );
-                                        window.paint_quad(fill(cell_bounds, bg));
+                                        window.paint_quad(fill(span_bounds, bg));
                                     }
                                 }
                                 let center_bounds = Bounds::new(
@@ -1327,7 +1503,7 @@ impl OverlayView {
         let sel_w = physical_to_logical(rect.width, scale);
         let sel_h = physical_to_logical(rect.height, scale);
 
-        let bar_w = 390.0f32;
+        let bar_w = 458.0f32;
         let bar_h = 40.0f32;
         let left = (sel_l + sel_w * 0.5 - bar_w * 0.5).clamp(8.0, (total_w - bar_w - 8.0).max(8.0));
         let top = if sel_t + sel_h + 10.0 + bar_h <= total_h {
@@ -1385,7 +1561,15 @@ impl OverlayView {
             .items_center()
             .gap_1p5()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, event: &MouseUpEvent, window, cx| {
+                    if this.drag_origin.is_some() || this.adjust_drag.is_some() {
+                        this.on_mouse_up(event, window, cx);
+                    }
+                    cx.stop_propagation();
+                }),
+            )
             .child(
                 make_btn("btn-copy", "Copy", true).on_click(cx.listener(|this, _, window, cx| {
                     this.copy_selection(window, cx);
@@ -1412,6 +1596,13 @@ impl OverlayView {
                 make_btn("btn-ocr", "Pull Text", false).on_click(cx.listener(
                     |this, _, window, cx| {
                         this.ocr_selection(window, cx);
+                    },
+                )),
+            )
+            .child(
+                make_btn("btn-scan-qr", "Scan QR", false).on_click(cx.listener(
+                    |this, _, window, cx| {
+                        this.qr_selection(window, cx);
                     },
                 )),
             )
@@ -1523,9 +1714,22 @@ impl OverlayView {
                     .items_center()
                     .gap_1()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_up(
+                        MouseButton::Left,
+                        cx.listener(|this, event: &MouseUpEvent, window, cx| {
+                            if this.drag_origin.is_some() || this.adjust_drag.is_some() {
+                                this.on_mouse_up(event, window, cx);
+                            }
+                            cx.stop_propagation();
+                        }),
+                    )
                     .child(
-                        mode_btn("mode-region", "Region", self.mode == CaptureMode::Region, false)
+                        mode_btn(
+                            "mode-region",
+                            "Region",
+                            self.mode == CaptureMode::Region && !is_full_selected,
+                            false,
+                        )
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.switch_mode(CaptureMode::Region, window, cx);
                             })),
@@ -1667,9 +1871,11 @@ impl Render for OverlayView {
             } => {
                 let rect_copy = *rect;
                 let is_win = *is_window_capture;
-                root = root
-                    .child(self.render_scrim_and_selection(rect_copy, is_win, !is_win))
-                    .child(self.render_quick_bar(rect_copy, cx));
+                let is_moving = matches!(self.adjust_drag, Some((_, _, _, orig)) if orig != rect_copy);
+                root = root.child(self.render_scrim_and_selection(rect_copy, is_win, !is_win));
+                if !is_moving {
+                    root = root.child(self.render_quick_bar(rect_copy, cx));
+                }
             }
         }
 

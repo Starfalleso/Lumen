@@ -19,6 +19,63 @@ pub enum StackCorner {
     TopLeft,
 }
 
+/// File format used by automated saving after capture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AutoSaveFormat {
+    #[default]
+    Png,
+    Jpg,
+    WebP,
+}
+
+impl AutoSaveFormat {
+    pub fn label(self) -> &'static str {
+        match self {
+            AutoSaveFormat::Png => "PNG",
+            AutoSaveFormat::Jpg => "JPG",
+            AutoSaveFormat::WebP => "WebP",
+        }
+    }
+
+    pub fn ext(self) -> &'static str {
+        match self {
+            AutoSaveFormat::Png => "png",
+            AutoSaveFormat::Jpg => "jpg",
+            AutoSaveFormat::WebP => "webp",
+        }
+    }
+}
+
+/// ShareX-style automated actions executed after capturing a screenshot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AfterCaptureTasks {
+    pub auto_save: bool,
+    pub auto_save_format: AutoSaveFormat,
+    pub auto_redact_secrets: bool,
+    pub auto_ocr_copy: bool,
+    pub auto_scan_qr: bool,
+    pub auto_open_studio: bool,
+    pub auto_pin: bool,
+    pub show_corner_stack: bool,
+}
+
+impl Default for AfterCaptureTasks {
+    fn default() -> Self {
+        Self {
+            auto_save: false,
+            auto_save_format: AutoSaveFormat::Png,
+            auto_redact_secrets: false,
+            auto_ocr_copy: false,
+            auto_scan_qr: false,
+            auto_open_studio: false,
+            auto_pin: false,
+            show_corner_stack: true,
+        }
+    }
+}
+
 /// User-saved Beautify Studio preset stored in `config.toml`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -79,6 +136,7 @@ pub struct Config {
     pub audio_output_device: Option<String>,
     pub audio_input_device: Option<String>,
     pub gif_trim_after_record: bool,
+    pub after_capture: AfterCaptureTasks,
     pub custom_beautify_presets: Vec<CustomBeautifyPreset>,
 }
 
@@ -110,6 +168,7 @@ impl Default for Config {
             audio_output_device: None,
             audio_input_device: None,
             gif_trim_after_record: true,
+            after_capture: AfterCaptureTasks::default(),
             custom_beautify_presets: Vec::new(),
         }
     }
@@ -201,6 +260,10 @@ mod tests {
         assert!(cfg.record_system_audio);
         assert!(!cfg.record_microphone);
         assert_eq!(cfg.record_countdown_secs, 0);
+        assert!(!cfg.after_capture.auto_save);
+        assert_eq!(cfg.after_capture.auto_save_format, AutoSaveFormat::Png);
+        assert!(!cfg.after_capture.auto_redact_secrets);
+        assert!(cfg.after_capture.show_corner_stack);
     }
 
     #[test]

@@ -32,7 +32,10 @@ use windows::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetDC, GetMonitorInfoW, HDC, HMONITOR, MONITORINFOEXW, ReleaseDC,
     SRCCOPY, SelectObject,
 };
-use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
+use windows::Win32::System::Com::{
+    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
+    CoTaskMemFree, CoUninitialize,
+};
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
     RegisterClipboardFormatW, SetClipboardData,
@@ -51,7 +54,10 @@ use windows::Win32::UI::HiDpi::{
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_WHEEL, MOUSEINPUT, SendInput,
 };
-use windows::Win32::UI::Shell::DROPFILES;
+use windows::Win32::UI::Shell::{
+    DROPFILES, FileOpenDialog, FOS_FORCEFILESYSTEM, FOS_NOCHANGEDIR, FOS_PICKFOLDERS,
+    IFileOpenDialog, IShellItem, SHCreateItemFromParsingName, SIGDN_FILESYSPATH,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GWL_EXSTYLE, GetWindowLongW, GetWindowRect, GetWindowTextW, IsIconic,
     IsWindowVisible, SetCursorPos, USER_DEFAULT_SCREEN_DPI, WS_EX_TOOLWINDOW,
@@ -1130,6 +1136,59 @@ pub fn prompt_save_image_path(
     result
 }
 
+/// Opens a native Windows folder picker dialog on a dedicated STA thread so modal Win32 dialog
+/// loops never re-enter GPUI's main thread.
+pub fn prompt_pick_folder_sta(initial_dir: PathBuf) -> Option<PathBuf> {
+    std::thread::Builder::new()
+        .name("lumen-folder-dialog".to_owned())
+        .spawn(move || prompt_pick_folder(&initial_dir))
+        .ok()
+        .and_then(|jh| jh.join().ok().flatten())
+}
+
+fn prompt_pick_folder(initial_dir: &Path) -> Option<PathBuf> {
+    let com_ok = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
+    let result = (|| -> Option<PathBuf> {
+        let dialog: IFileOpenDialog =
+            unsafe { CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER) }.ok()?;
+        let opts = unsafe { dialog.GetOptions() }.ok()?;
+        unsafe {
+            dialog
+                .SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_NOCHANGEDIR)
+                .ok()?;
+            dialog.SetTitle(w!("Choose Default Save Folder")).ok()?;
+        }
+        if initial_dir.exists() {
+            let mut wide: Vec<u16> = initial_dir
+                .as_os_str()
+                .to_string_lossy()
+                .encode_utf16()
+                .collect();
+            wide.push(0);
+            if let Ok(item) = unsafe {
+                SHCreateItemFromParsingName::<_, _, IShellItem>(
+                    windows::core::PCWSTR(wide.as_ptr()),
+                    None,
+                )
+            } {
+                let _ = unsafe { dialog.SetFolder(&item) };
+            }
+        }
+        if unsafe { dialog.Show(None) }.is_err() {
+            return None;
+        }
+        let item = unsafe { dialog.GetResult() }.ok()?;
+        let display = unsafe { item.GetDisplayName(SIGDN_FILESYSPATH) }.ok()?;
+        let path_str = unsafe { display.to_string() }.ok();
+        unsafe { CoTaskMemFree(Some(display.as_ptr() as *const c_void)) };
+        path_str.filter(|s| !s.is_empty()).map(PathBuf::from)
+    })();
+    if com_ok {
+        unsafe { CoUninitialize() };
+    }
+    result
+}
+
 /// Saves `img` as PNG, JPG, or WebP (inferred from `path` extension) to `path`.
 pub fn save_image_to_path(img: &RgbaImage, path: &Path) -> Result<PathBuf> {
     if let Some(parent) = path.parent() {
@@ -1161,9 +1220,8 @@ pub fn save_image_to_path(img: &RgbaImage, path: &Path) -> Result<PathBuf> {
     Ok(path.to_path_buf())
 }
 
-/// Saves `img` as a timestamped PNG inside `dir`, returning the resulting file path.
-#[allow(dead_code)]
-pub fn save_image_to_dir(img: &RgbaImage, dir: &Path) -> Result<PathBuf> {
+/// Saves `img` as a timestamped PNG/JPG/WebP inside `dir`, returning the resulting file path.
+pub fn save_image_with_ext_to_dir(img: &RgbaImage, dir: &Path, ext: &str) -> Result<PathBuf> {
     fs::create_dir_all(dir)
         .with_context(|| format!("creating screenshot folder {}", dir.display()))?;
     let st = unsafe { GetLocalTime() };
@@ -1172,16 +1230,20 @@ pub fn save_image_to_dir(img: &RgbaImage, dir: &Path) -> Result<PathBuf> {
         st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond
     );
 
-    let mut candidate = dir.join(format!("{base_name}.png"));
+    let mut candidate = dir.join(format!("{base_name}.{ext}"));
     let mut suffix = 1u32;
     while candidate.exists() {
-        candidate = dir.join(format!("{base_name}_{suffix}.png"));
+        candidate = dir.join(format!("{base_name}_{suffix}.{ext}"));
         suffix += 1;
     }
 
-    img.save_with_format(&candidate, ImageFormat::Png)
-        .with_context(|| format!("saving PNG to {}", candidate.display()))?;
-    Ok(candidate)
+    save_image_to_path(img, &candidate)
+}
+
+/// Saves `img` as a timestamped PNG inside `dir`, returning the resulting file path.
+#[allow(dead_code)]
+pub fn save_image_to_dir(img: &RgbaImage, dir: &Path) -> Result<PathBuf> {
+    save_image_with_ext_to_dir(img, dir, "png")
 }
 
 /// Captures a screen-coordinate rectangle directly via GDI `BitBlt` into an `RgbaImage`.

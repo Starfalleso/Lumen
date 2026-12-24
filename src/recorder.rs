@@ -1257,7 +1257,11 @@ pub fn open_done_card(
         10,
     );
     let palette = config.theme.palette();
-    let timeout_ms = (config.stack_timeout_secs.max(6)) * 1000;
+    let timeout_ms = if config.stack_timeout_secs == 0 {
+        0
+    } else {
+        config.stack_timeout_secs.max(6) * 1000
+    };
     let file_size = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
 
     let handle = cx.open_window(
@@ -1323,6 +1327,10 @@ struct RecordingDoneView {
 
 impl RecordingDoneView {
     fn start_auto_dismiss(&mut self, cx: &mut Context<Self>) {
+        // 0 means stay on screen indefinitely until manually dismissed.
+        if self.remaining_ms == 0 {
+            return;
+        }
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()

@@ -522,6 +522,45 @@ pub fn render_qr_rgba(
     Ok(img)
 }
 
+/// Decodes any QR codes visible in `img` using `rqrr`, returning their UTF-8 payloads.
+pub fn decode_qr_rgba(img: &RgbaImage) -> Vec<String> {
+    let w = img.width() as usize;
+    let h = img.height() as usize;
+    if w < 16 || h < 16 {
+        return Vec::new();
+    }
+    let mut luma: Vec<u8> = Vec::with_capacity(w * h);
+    for px in img.pixels() {
+        let [r, g, b, _] = px.0;
+        let y = (0.299 * r as f32 + 0.587 * g as f32 + 0.114 * b as f32)
+            .round()
+            .clamp(0.0, 255.0) as u8;
+        luma.push(y);
+    }
+
+    let mut results = decode_luma_buffer(w, h, &luma);
+    if results.is_empty() {
+        // Retry inverted (for light-on-dark stylized QR codes).
+        let inv: Vec<u8> = luma.into_iter().map(|v| 255u8.saturating_sub(v)).collect();
+        results = decode_luma_buffer(w, h, &inv);
+    }
+    results
+}
+
+fn decode_luma_buffer(w: usize, h: usize, luma: &[u8]) -> Vec<String> {
+    let mut prepared = rqrr::PreparedImage::prepare_from_greyscale(w, h, |x, y| luma[y * w + x]);
+    let grids = prepared.detect_grids();
+    let mut out = Vec::new();
+    for grid in grids {
+        if let Ok((_, content)) = grid.decode() {
+            if !content.is_empty() && !out.contains(&content) {
+                out.push(content);
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -568,5 +607,31 @@ mod tests {
         assert_eq!(img.get_pixel(0, 0).0, [255, 255, 255, 255]);
         // Top-left finder corner inside quiet zone is foreground dark
         assert_eq!(img.get_pixel(2 * 6 + 1, 2 * 6 + 1).0, [15, 23, 42, 255]);
+    }
+
+    #[test]
+    fn encode_and_decode_qr_roundtrip() {
+        let payload = "https://lumen.local/capture?v=0.3.0 hello world";
+        let qr_img = render_qr_rgba(
+            payload,
+            6,
+            4,
+            [15, 23, 42, 255],
+            [255, 255, 255, 255],
+        )
+        .expect("render qr");
+        let decoded = decode_qr_rgba(&qr_img);
+        assert_eq!(decoded, vec![payload.to_owned()]);
+
+        // Inverted light-on-dark QR should also decode cleanly.
+        let inv_img = render_qr_rgba(
+            "Lumen Inverted QR",
+            6,
+            4,
+            [248, 250, 252, 255],
+            [15, 23, 42, 255],
+        )
+        .expect("render inv qr");
+        assert_eq!(decode_qr_rgba(&inv_img), vec!["Lumen Inverted QR".to_owned()]);
     }
 }

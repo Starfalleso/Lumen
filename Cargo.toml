@@ -1,6 +1,6 @@
 [package]
 name = "lumen"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
 description = "Fast, lightweight CleanShot-style Windows 11 screenshot, pin, and beautify utility"
 
@@ -10,6 +10,7 @@ gpui = "0.2.2"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 raw-window-handle = "0.6"
 regex = "1"
+rqrr = { version = "0.11.0", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 smallvec = "1"
